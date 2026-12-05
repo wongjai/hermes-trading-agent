@@ -1,0 +1,44 @@
+# Secrets & credentials (NEVER commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*secret*
+*credential*
+*private_key*
+*wallet*.json
+
+# Hermes runtime / session / local state
+sessions/
+state.db
+state.db-*
+*.db
+*.sqlite
+*.sqlite3
+logs/
+*.log
+unsent-retains/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node
+node_modules/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
