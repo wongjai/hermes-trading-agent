@@ -1,0 +1,67 @@
+{
+  "blueprint_version": "0.3.1",
+  "file": "src/poly_arb/slow/template_verifier.py",
+  "files": {
+    "config/risk_limits.yaml": "677e774abacf5f8f6d022d5482a7b9bb88502019d597efebf48821e375fb4adc",
+    "src/poly_arb/metadata.py": "64ee2a9d320d5d4fe5343a9ef9c8aca6c889acd113d922f12a773e955acdc219",
+    "src/poly_arb/models.py": "2bcd04d090de2b0ed1704a45857ff4ed587217f7f8b077839bf089511e086512",
+    "src/poly_arb/phase0/historical_audit.py": "ad29cd32e75b378536e282bf902fc11a07292b1e1ba3aa7243c0fd29d984e34e",
+    "src/poly_arb/slow/gamma_crawler.py": "26df738280b30ba658715b93ea8d85c0a16caed7227c7f254b55135e873674b8",
+    "src/poly_arb/slow/template_verifier.py": "a9e378042bff3a7c8ebbce549fb547e25014ef233a31ebed9a288d2a9c8f175c",
+    "src/poly_arb/stats.py": "106bc5fd1418a8299c8b4a4ab800b8739f0a2d27073f7fffac25c77d04765e7b"
+  },
+  "freeze_history": [
+    {
+      "blueprint_version": "0.3.1",
+      "file": "src/poly_arb/slow/template_verifier.py",
+      "frozen_at_utc": "2026-12-06T08:44:28.968661+00:00",
+      "notes": "Initial v0.3.1 frozen parser before Gate 0A historical replay",
+      "sha256": "8e722069af7ec23a7c0b5cd1f257d5a85a1bf916014b07c82e0fcc612d590f7d"
+    },
+    {
+      "blueprint_version": "0.3.1",
+      "file": "src/poly_arb/slow/template_verifier.py",
+      "files": {
+        "src/poly_arb/metadata.py": "44e8f77b5d390ce0ef5f045124c092fe896a0e6e72acf74db71015dd917b2036",
+        "src/poly_arb/models.py": "8cf58511e405e68575da0f37d0ccf22427e0f2f2f3d0d1afb1cca97b94283578",
+        "src/poly_arb/phase0/historical_audit.py": "385c79dc05603c3d3d7cdaa63a619e8f9a9d5f05636850419adf0b0432ee3035",
+        "src/poly_arb/slow/gamma_crawler.py": "5c917be1a241a4359459ccd2f8306377e9868ca96cb8f145f9efdd5a7e942fa7",
+        "src/poly_arb/slow/template_verifier.py": "a5eb0f0a4cd333215be043ec4e393c47b80649e8208eeb8916f38ea4f773bc2c",
+        "src/poly_arb/stats.py": "106bc5fd1418a8299c8b4a4ab800b8739f0a2d27073f7fffac25c77d04765e7b"
+      },
+      "frozen_at_utc": "2026-12-06T09:54:59.666926+00:00",
+      "git_commit": "1caefdc430b8088f38064efc4c714fae06b4c745",
+      "holdout_cutoff_utc": null,
+      "notes": "",
+      "reason": "Phase 0 Round 1 audit fixes (Claude + Codex)",
+      "sha256": "a8b2f1d4c5f1745e475acb5ead91456caf432e82460d7043b80eb4768fee37a3"
+    },
+    {
+      "blueprint_version": "0.3.1",
+      "file": "src/poly_arb/slow/template_verifier.py",
+      "files": {
+        "config/risk_limits.yaml": "677e774abacf5f8f6d022d5482a7b9bb88502019d597efebf48821e375fb4adc",
+        "src/poly_arb/metadata.py": "64ee2a9d320d5d4fe5343a9ef9c8aca6c889acd113d922f12a773e955acdc219",
+        "src/poly_arb/models.py": "b4db530bccc8b20119cf334d51ca618d6aa4a02a940aca632f4b6363f93949ab",
+        "src/poly_arb/phase0/historical_audit.py": "9f56776adcb24211d681a75e6a7d770fd784b4936da1a40eacb08f7f06679312",
+        "src/poly_arb/slow/gamma_crawler.py": "f77be97c6b77da8ad7c2ddc99af14170d225b5c72aad0a2106348c91876a761a",
+        "src/poly_arb/slow/template_verifier.py": "bec8c5470bc1cc643e3ba0132992c7252d372ccbf88197117aeec979b8372d6d",
+        "src/poly_arb/stats.py": "106bc5fd1418a8299c8b4a4ab800b8739f0a2d27073f7fffac25c77d04765e7b"
+      },
+      "frozen_at_utc": "2026-12-06T10:34:08.097740+00:00",
+      "git_commit": "1caefdc430b8088f38064efc4c714fae06b4c745-dirty",
+      "git_dirty": true,
+      "holdout_cutoff_utc": "2026-12-06T00:00:00Z",
+      "notes": "",
+      "reason": "Phase 0 Round-2 Carbon audit fixes (R2-B1/B2, R2-H1..H6, R2-M1..M5)",
+      "sha256": "a0238940d3112ef9c956133fbe72b296c0450e51e5e08cb09f7624729af51f42"
+    }
+  ],
+  "frozen_at_utc": "2026-12-06T12:29:16.114728+00:00",
+  "git_commit": "e38673a13a7bd63858049a2a0de9ac8f2c608ff9",
+  "git_dirty": false,
+  "holdout_cutoff_utc": "2026-12-06T00:00:00Z",
+  "notes": "",
+  "reason": "Clean committed Phase 0 freeze after Claude, Codex, and Carbon audit closures",
+  "sha256": "795706c824252de4ea53c5ee56103fb6d439a6066adad3a83735a4f4645d885b"
+}
