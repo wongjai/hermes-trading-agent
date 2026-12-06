@@ -642,11 +642,16 @@ def test_stage1_hardening_contracts_negrisk_fees_dedup_utc_and_oracle_proposed()
     assert enriched[0].oracle_state.ancillary_data_hash == hashlib.sha256(b"onchain ancillary").hexdigest()
 
 
-def test_multifile_freeze_manifest_roundtrip_refreeze_and_tamper_detection(tmp_path: Path) -> None:
+def test_multifile_freeze_manifest_roundtrip_refreeze_and_tamper_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import poly_arb.slow.template_verifier as tv_mod
+
     manifest = tmp_path / "parser_freeze.json"
 
     # R2-H6: Refusing dirty freeze when dependency files are untracked/dirty unless allow_dirty_dev=True
     assert "config/risk_limits.yaml" in FREEZE_DEPENDENCY_FILES
+    monkeypatch.setattr(tv_mod, "is_git_dirty", lambda *a, **k: True)
     git_ver = get_git_commit()
     assert git_ver == "untracked" or git_ver.endswith("-dirty")
     with pytest.raises(ParserFreezeError):
@@ -666,6 +671,19 @@ def test_multifile_freeze_manifest_roundtrip_refreeze_and_tamper_detection(tmp_p
     assert set(info["files"].keys()) == set(FREEZE_DEPENDENCY_FILES)
     assert info["holdout_cutoff_utc"] == "2026-11-01T00:00:00Z"
     assert info["git_dirty"] is True
+
+    # Clean git tree allows allow_dirty_dev=False and records git_dirty=False
+    clean_manifest = tmp_path / "parser_freeze_clean.json"
+    monkeypatch.setattr(tv_mod, "is_git_dirty", lambda *a, **k: False)
+    clean_info = write_freeze_manifest(
+        clean_manifest,
+        notes="clean commit freeze",
+        holdout_cutoff_utc="2026-11-01T00:00:00Z",
+        allow_dirty_dev=False,
+    )
+    assert clean_info["git_dirty"] is False
+    assert not str(clean_info["git_commit"]).endswith("-dirty")
+    monkeypatch.setattr(tv_mod, "is_git_dirty", lambda *a, **k: True)
 
     verified = verify_freeze_manifest(manifest)
     assert verified["sha256"] == info["sha256"]
