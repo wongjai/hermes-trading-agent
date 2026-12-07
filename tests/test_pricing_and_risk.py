@@ -1036,12 +1036,14 @@ def test_static_zero_key_read_only_boundary() -> None:
             request_files.append(py_file)
     assert hits == []
 
-    # Only PolymarketReadOnlyClient._rpc_eth_call may call .request(), and strictly for eth_call
+    # Only PolymarketReadOnlyClient may call .request(), strictly for read-only /books and eth_call
     ro_path = src_root / "clients" / "polymarket_ro.py"
     assert request_files == [ro_path]
     ro_text = ro_path.read_text(encoding="utf-8")
-    assert ro_text.count(".request(") == 1
+    assert ro_text.count(".request(") == 2
     assert '"method": "eth_call"' in ro_text
+    assert 'f"{self._ep.clob_base_url}/books"' in ro_text
+    assert "/order" not in ro_text
 
 
 def test_codex_poc_61_signed_sell_order_notional_floor() -> None:

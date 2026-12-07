@@ -32,7 +32,7 @@ import platform
 import signal
 import subprocess
 import time
-from typing import Any, TextIO
+from typing import Any, Callable, TextIO
 import uuid
 
 import websockets
@@ -238,7 +238,6 @@ def serialize_book_snapshot(snap: OrderBookSnapshot, *, top_n: int | None = None
     return {
         "asset_id": snap.asset_id,
         "timestamp_ms": snap.timestamp_ms,
-        "book_hash": snap.book_hash,
         "tick_size": str(snap.tick_size) if snap.tick_size is not None else None,
         "min_order_size": str(snap.min_order_size) if snap.min_order_size is not None else None,
         "bids": [[str(lv.price), str(lv.size), lv.first_seen_ts_ms] for lv in bids_seq],
@@ -255,6 +254,46 @@ def _serialize_market_uid(uid: MarketUID) -> dict[str, Any]:
         "condition_id": uid.condition_id,
         "yes_token_id": uid.yes_token_id,
         "no_token_id": uid.no_token_id,
+    }
+
+
+def _serialize_leg_params(p: MarketParamsEpoch) -> dict[str, Any]:
+    return {
+        "minimum_tick_size": str(p.minimum_tick_size),
+        "minimum_order_size": str(p.minimum_order_size),
+        "fee_rate_bps": p.fee_rate_bps,
+        "fees_enabled": p.fee_schedule.fees_enabled,
+        "fee_rate": str(p.fee_schedule.rate),
+        "fee_exponent": str(p.fee_schedule.exponent),
+    }
+
+
+def serialize_market_def(m: BinaryMarket) -> dict[str, Any]:
+    return {
+        "condition_id": m.uid.condition_id,
+        "event_id": m.event_id,
+        "event_slug": m.event_slug,
+        "question": m.question,
+        "description": m.description,
+        "yes_token_id": m.uid.yes_token_id,
+        "no_token_id": m.uid.no_token_id,
+        "end_date_iso": m.end_date_iso,
+    }
+
+
+def serialize_compact_pair_def(pair: LadderPair) -> dict[str, Any]:
+    ma = pair.market_a
+    mb = pair.market_b
+    return {
+        "pair_id": pair.pair_id,
+        "cluster_key": pair.cluster_key.as_str(),
+        "end_date_iso": ma.end_date_iso,
+        "leg1_token_id": pair.leg1_token_id,
+        "leg2_token_id": pair.leg2_token_id,
+        "leg1_params": _serialize_leg_params(ma.params),
+        "leg2_params": _serialize_leg_params(mb.params),
+        "rules_hash_a": pair.rules_hash_a,
+        "rules_hash_b": pair.rules_hash_b,
     }
 
 
@@ -305,41 +344,39 @@ def serialize_pair_meta(pair: LadderPair, *, verified_at_ts_ms: int | None = Non
         "ancillary_data_hash_a": oa.ancillary_data_hash,
         "ancillary_data_hash_b": ob.ancillary_data_hash,
         "verified_at_ts_ms": v_ts,
-        "leg1_params": {
-            "minimum_tick_size": str(pa.minimum_tick_size),
-            "minimum_order_size": str(pa.minimum_order_size),
-            "fee_rate_bps": pa.fee_rate_bps,
-            "fees_enabled": pa.fee_schedule.fees_enabled,
-            "fee_rate": str(pa.fee_schedule.rate),
-            "fee_exponent": str(pa.fee_schedule.exponent),
-        },
-        "leg2_params": {
-            "minimum_tick_size": str(pb.minimum_tick_size),
-            "minimum_order_size": str(pb.minimum_order_size),
-            "fee_rate_bps": pb.fee_rate_bps,
-            "fees_enabled": pb.fee_schedule.fees_enabled,
-            "fee_rate": str(pb.fee_schedule.rate),
-            "fee_exponent": str(pb.fee_schedule.exponent),
-        },
+        "leg1_params": _serialize_leg_params(pa),
+        "leg2_params": _serialize_leg_params(pb),
     }
 
 
 class DailyRotatingWriter:
     """Append-only daily-rotated JSONL (gzipped or plain) stream writer."""
 
-    def __init__(self, out_dir: Path, *, compress: bool = True) -> None:
+    def __init__(
+        self,
+        out_dir: Path,
+        *,
+        compress: bool = True,
+        on_rotate: Callable[[str], None] | None = None,
+    ) -> None:
         self._dir = out_dir
         self._dir.mkdir(parents=True, exist_ok=True)
         self._compress = compress
+        self._on_rotate = on_rotate
         self._current_day: str = ""
         self._fh: TextIO | None = None
         self.events_written: int = 0
         self._seq: int = 0
+        self._last_ts_ms: int = 0
 
     def _rotate_if_needed(self, ts_ms: int) -> None:
-        day = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+        clamped_ms = max(self._last_ts_ms, ts_ms)
+        day = datetime.fromtimestamp(clamped_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+        if self._current_day and day < self._current_day:
+            day = self._current_day
         if day == self._current_day and self._fh is not None:
             return
+        prev_day = self._current_day
         self.close()
         ext = ".jsonl.gz" if self._compress else ".jsonl"
         path = self._dir / f"stream_{day}{ext}"
@@ -348,6 +385,8 @@ class DailyRotatingWriter:
         else:
             self._fh = path.open("a", encoding="utf-8")
         self._current_day = day
+        if day != prev_day and self._on_rotate is not None:
+            self._on_rotate(day)
 
     def write(
         self,
@@ -358,8 +397,10 @@ class DailyRotatingWriter:
         recv_mono_ns: int | None = None,
         ws_epoch: int = 0,
     ) -> None:
-        now_ms = int(ts_ms if ts_ms is not None else time.time() * 1000)
-        mono_ns = int(recv_mono_ns if recv_mono_ns is not None else time.monotonic_ns())
+        del recv_mono_ns
+        raw_ms = int(ts_ms if ts_ms is not None else time.time() * 1000)
+        now_ms = max(self._last_ts_ms, raw_ms)
+        self._last_ts_ms = now_ms
         self._rotate_if_needed(now_ms)
         assert self._fh is not None
         self._seq += 1
@@ -367,7 +408,6 @@ class DailyRotatingWriter:
             "type": record_type,
             "seq": self._seq,
             "ts_ms": now_ms,
-            "recv_mono_ns": mono_ns,
             "ws_epoch": int(ws_epoch),
             "data": payload,
         }
@@ -532,8 +572,8 @@ class ReadOnlyBookRecorder:
         *,
         out_dir: Path,
         tag_slug: str | None = "crypto",
-        max_events: int = 200,
-        max_tokens: int = 200,
+        max_events: int = 300,
+        max_tokens: int = 1500,
         compress: bool = True,
         adjacent_only: bool = False,
         top_n_record: int | None = None,
@@ -567,7 +607,13 @@ class ReadOnlyBookRecorder:
         self._boot_id = _get_os_boot_id()
         self._config_sha256 = _compute_config_sha256(cfg)
 
-        self._writer = DailyRotatingWriter(out_dir, compress=compress)
+        self._emitted_market_cids: dict[str, str] = {}
+        self._emitted_pair_def_sigs: dict[str, str] = {}
+        self._writer = DailyRotatingWriter(
+            out_dir,
+            compress=compress,
+            on_rotate=self._on_daily_rotate,
+        )
         self._session_started = False
         self._clock_skew_s: float | None = None
         self._books: dict[str, LiveOrderBookState] = {}
@@ -596,6 +642,10 @@ class ReadOnlyBookRecorder:
             "metadata_anomalies": 0,
             "settlements_confirmed": 0,
         }
+
+    def _on_daily_rotate(self, _day: str) -> None:
+        self._emitted_market_cids.clear()
+        self._emitted_pair_def_sigs.clear()
 
     def _write_event(
         self,
@@ -833,7 +883,11 @@ class ReadOnlyBookRecorder:
             max_events=self._max_events,
         )
         s1 = filter_gamma_events_stage1(raw_events, chain_cfg=self._cfg.chain, mode="live")
-        s2 = discover_ladder_pairs(s1.accepted, adjacent_only=self._adjacent_only)
+        s2 = discover_ladder_pairs(
+            s1.accepted,
+            adjacent_only=self._adjacent_only,
+            allow_market_creation_window=True,
+        )
 
         # Index raw markets and Stage-1 markets by condition_id so disappearing pairs are still audited
         s1_by_cid: dict[str, BinaryMarket] = {
@@ -898,15 +952,32 @@ class ReadOnlyBookRecorder:
                     "quarantined": False,
                     "settled_terminal": False,
                 }
-                if (
-                    pair.market_a.oracle_state.status == OracleStatus.DISPUTED
-                    or pair.market_b.oracle_state.status == OracleStatus.DISPUTED
-                ):
+                init_verdict = evaluate_pair_metadata_transition(
+                    prev_rules_hash_a=pair.rules_hash_a,
+                    prev_rules_hash_b=pair.rules_hash_b,
+                    curr_rules_hash_a=pair.rules_hash_a,
+                    curr_rules_hash_b=pair.rules_hash_b,
+                    prev_params_epoch_a=pe_a,
+                    prev_params_epoch_b=pe_b,
+                    curr_params_epoch_a=pe_a,
+                    curr_params_epoch_b=pe_b,
+                    oracle_a=pair.market_a.oracle_state,
+                    oracle_b=pair.market_b.oracle_state,
+                    prev_ancillary_a=pair.market_a.oracle_state.ancillary_data_hash,
+                    prev_ancillary_b=pair.market_b.oracle_state.ancillary_data_hash,
+                )
+                if init_verdict.quarantine or init_verdict.stop_new_entries:
+                    reasons_init = list(init_verdict.reasons)
+                    if (
+                        pair.market_a.oracle_state.status == OracleStatus.DISPUTED
+                        or pair.market_b.oracle_state.status == OracleStatus.DISPUTED
+                    ) and "initial_oracle_disputed" not in reasons_init:
+                        reasons_init.insert(0, "initial_oracle_disputed")
                     self._emit_anomaly(
                         pair_id=pair.pair_id,
-                        quarantine=True,
+                        quarantine=init_verdict.quarantine,
                         stop_new_entries=True,
-                        reasons=["initial_oracle_disputed"],
+                        reasons=reasons_init or ["initial_oracle_anomaly"],
                     )
             else:
                 verdict = evaluate_pair_metadata_transition(
@@ -1082,26 +1153,179 @@ class ReadOnlyBookRecorder:
             self._books.setdefault(tok, LiveOrderBookState(tok))
 
         verified_at_ms = int(time.time() * 1000)
+        self._writer._rotate_if_needed(verified_at_ms)
+
+        market_defs_to_emit: list[dict[str, Any]] = []
+        pair_defs_to_emit: list[dict[str, Any]] = []
+        oracle_states: dict[str, dict[str, Any]] = {}
+
+        for pair in new_pairs.values():
+            for m in (pair.market_a, pair.market_b):
+                cid_lower = m.uid.condition_id.lower()
+                m_def = serialize_market_def(m)
+                m_sig = json.dumps(m_def, sort_keys=True, separators=(",", ":"))
+                if self._emitted_market_cids.get(cid_lower) != m_sig:
+                    self._emitted_market_cids[cid_lower] = m_sig
+                    market_defs_to_emit.append(m_def)
+
+            p_def = serialize_compact_pair_def(pair)
+            sig = json.dumps(p_def, sort_keys=True, separators=(",", ":"))
+            if self._emitted_pair_def_sigs.get(pair.pair_id) != sig:
+                self._emitted_pair_def_sigs[pair.pair_id] = sig
+                pair_defs_to_emit.append(p_def)
+
+            oa = pair.market_a.oracle_state
+            ob = pair.market_b.oracle_state
+            if (
+                oa.status.value != "UNRESOLVED"
+                or ob.status.value != "UNRESOLVED"
+                or oa.yes_payout is not None
+                or ob.yes_payout is not None
+                or oa.proposed_yes_payout is not None
+                or ob.proposed_yes_payout is not None
+                or oa.proposal_unverified
+                or ob.proposal_unverified
+            ):
+                oracle_states[pair.pair_id] = {
+                    "oracle_status_a": oa.status.value,
+                    "oracle_status_b": ob.status.value,
+                    "yes_payout_a": str(oa.yes_payout) if oa.yes_payout is not None else None,
+                    "yes_payout_b": str(ob.yes_payout) if ob.yes_payout is not None else None,
+                    "proposed_yes_payout_a": str(oa.proposed_yes_payout) if oa.proposed_yes_payout is not None else None,
+                    "proposed_yes_payout_b": str(ob.proposed_yes_payout) if ob.proposed_yes_payout is not None else None,
+                    "proposal_unverified_a": bool(oa.proposal_unverified),
+                    "proposal_unverified_b": bool(ob.proposal_unverified),
+                    "raw_outcome_prices_a": list(oa.raw_outcome_prices),
+                    "raw_outcome_prices_b": list(ob.raw_outcome_prices),
+                }
+
         self._write_event(
             "meta_snapshot",
             {
+                "schema_version": 2,
                 "request_start_ts_ms": meta_req_start_ms,
                 "verified_at_ts_ms": verified_at_ms,
                 "parser_sha256": self._parser_sha256,
                 "active_pairs_count": len(new_pairs),
                 "subscribed_tokens_count": len(seen_tok),
                 "quarantined_pairs": sorted(self._quarantined_pairs),
-                "pairs": [
-                    serialize_pair_meta(p, verified_at_ts_ms=verified_at_ms)
-                    for p in new_pairs.values()
-                ],
+                "market_defs": market_defs_to_emit,
+                "pair_defs": pair_defs_to_emit,
+                "active_pair_ids": sorted(new_pairs.keys()),
+                "oracle_states": oracle_states,
             },
+            ts_ms=verified_at_ms,
         )
         self.stats["meta_refreshes"] += 1
 
         if seen_tok != self._subscribed_tokens:
             self._subscribed_tokens = seen_tok
             self._tokens_changed_event.set()
+
+    def _emit_checksum_skipped(
+        self,
+        tok: str,
+        *,
+        top_n: int,
+        now_ms: int,
+        req_start_ms: int | None = None,
+        seq_before: int | None = None,
+        seq_after: int | None = None,
+        ws_epoch_before: int | None = None,
+        ws_epoch_after: int | None = None,
+        book_replaced: bool | None = None,
+    ) -> None:
+        self.stats["checksum_skipped_inflight"] += 1
+        payload: dict[str, Any] = {
+            "asset_id": tok,
+            "matched": None,
+            "status": "skipped_inflight_delta",
+            "top_n": top_n,
+        }
+        if seq_before is not None:
+            payload["seq_before"] = seq_before
+        if seq_after is not None:
+            payload["seq_after"] = seq_after
+        if ws_epoch_before is not None:
+            payload["ws_epoch_before"] = ws_epoch_before
+        if ws_epoch_after is not None:
+            payload["ws_epoch_after"] = ws_epoch_after
+        if book_replaced is not None:
+            payload["book_replaced"] = book_replaced
+        if req_start_ms is not None:
+            payload["request_start_ts_ms"] = req_start_ms
+        self._write_event("checksum_result", payload, ts_ms=now_ms)
+
+    def _emit_checksum_matched(
+        self,
+        tok: str,
+        book_obj: LiveOrderBookState,
+        *,
+        top_n: int,
+        req_start_ms: int,
+        now_ms: int,
+    ) -> None:
+        self.stats["checksum_ok"] += 1
+        book_obj.last_ok_ts_ms = now_ms
+        if book_obj.tainted:
+            book_obj.tainted = False
+            book_obj.frozen_for_resync = False
+            self._write_event(
+                "book_taint",
+                {"asset_id": tok, "tainted": False, "reason": "checksum_matched"},
+                ts_ms=now_ms,
+            )
+        self._write_event(
+            "checksum_result",
+            {
+                "asset_id": tok,
+                "matched": True,
+                "status": "matched",
+                "top_n": top_n,
+                "request_start_ts_ms": req_start_ms,
+            },
+            ts_ms=now_ms,
+        )
+
+    def _emit_checksum_mismatch(
+        self,
+        tok: str,
+        book_obj: LiveOrderBookState,
+        *,
+        top_n: int,
+        req_start_ms: int,
+        now_ms: int,
+    ) -> None:
+        # Confirmed mismatch with zero intervening WS updates -> taint & freeze, NEVER overwrite with stale REST!
+        self.stats["checksum_mismatch"] += 1
+        from_ts = book_obj.last_ok_ts_ms or book_obj.last_ts_ms
+        if not book_obj.tainted:
+            book_obj.tainted = True
+            self._write_event(
+                "book_taint",
+                {
+                    "asset_id": tok,
+                    "tainted": True,
+                    "from_ts_ms": from_ts,
+                    "reason": "checksum_mismatch",
+                },
+                ts_ms=now_ms,
+            )
+        book_obj.frozen_for_resync = True
+        self._pending_resync_tokens.add(tok)
+        self._resync_event.set()
+        self._write_event(
+            "checksum_result",
+            {
+                "asset_id": tok,
+                "matched": False,
+                "status": "mismatch",
+                "top_n": top_n,
+                "from_ts_ms": from_ts,
+                "request_start_ts_ms": req_start_ms,
+            },
+            ts_ms=now_ms,
+        )
 
     async def _verify_token_checksum(
         self,
@@ -1114,18 +1338,11 @@ class ReadOnlyBookRecorder:
             book_obj_before = self._books.get(tok)
             if book_obj_before is None or book_obj_before.last_ts_ms == 0:
                 if attempt > 0:
-                    now_ms = int(time.time() * 1000)
-                    self.stats["checksum_skipped_inflight"] += 1
-                    self._write_event(
-                        "checksum_result",
-                        {
-                            "asset_id": tok,
-                            "matched": None,
-                            "status": "skipped_inflight_delta",
-                            "top_n": top_n,
-                            "book_replaced": True,
-                        },
-                        ts_ms=now_ms,
+                    self._emit_checksum_skipped(
+                        tok,
+                        top_n=top_n,
+                        now_ms=int(time.time() * 1000),
+                        book_replaced=True,
                     )
                     return "skipped_inflight_delta"
                 return "skipped_uninitialized"
@@ -1143,102 +1360,161 @@ class ReadOnlyBookRecorder:
 
             # CX-8 (POC #69): Never compare/match if the book object or ws_epoch changed mid-flight.
             if book_obj_after is not book_obj_before or ws_epoch_after != ws_epoch_before:
-                self.stats["checksum_skipped_inflight"] += 1
-                self._write_event(
-                    "checksum_result",
-                    {
-                        "asset_id": tok,
-                        "matched": None,
-                        "status": "skipped_inflight_delta",
-                        "top_n": top_n,
-                        "seq_before": seq_before,
-                        "seq_after": seq_after,
-                        "ws_epoch_before": ws_epoch_before,
-                        "ws_epoch_after": ws_epoch_after,
-                        "book_replaced": book_obj_after is not book_obj_before,
-                        "request_start_ts_ms": req_start_ms,
-                    },
-                    ts_ms=now_ms,
+                self._emit_checksum_skipped(
+                    tok,
+                    top_n=top_n,
+                    now_ms=now_ms,
+                    req_start_ms=req_start_ms,
+                    seq_before=seq_before,
+                    seq_after=seq_after,
+                    ws_epoch_before=ws_epoch_before,
+                    ws_epoch_after=ws_epoch_after,
+                    book_replaced=book_obj_after is not book_obj_before,
                 )
                 return "skipped_inflight_delta"
 
             if seq_after != seq_before:
                 if attempt == 0:
                     continue
-                self.stats["checksum_skipped_inflight"] += 1
-                self._write_event(
-                    "checksum_result",
-                    {
-                        "asset_id": tok,
-                        "matched": None,
-                        "status": "skipped_inflight_delta",
-                        "top_n": top_n,
-                        "seq_before": seq_before,
-                        "seq_after": seq_after,
-                        "request_start_ts_ms": req_start_ms,
-                    },
-                    ts_ms=now_ms,
+                self._emit_checksum_skipped(
+                    tok,
+                    top_n=top_n,
+                    now_ms=now_ms,
+                    req_start_ms=req_start_ms,
+                    seq_before=seq_before,
+                    seq_after=seq_after,
                 )
                 return "skipped_inflight_delta"
 
             rest_sig = rest_snap.top_n_signature(top_n)
-            matched = local_sig_before == rest_sig
-            if matched:
-                self.stats["checksum_ok"] += 1
-                book_obj_before.last_ok_ts_ms = now_ms
-                if book_obj_before.tainted:
-                    book_obj_before.tainted = False
-                    book_obj_before.frozen_for_resync = False
-                    self._write_event(
-                        "book_taint",
-                        {"asset_id": tok, "tainted": False, "reason": "checksum_matched"},
-                        ts_ms=now_ms,
-                    )
-                self._write_event(
-                    "checksum_result",
-                    {
-                        "asset_id": tok,
-                        "matched": True,
-                        "status": "matched",
-                        "top_n": top_n,
-                        "request_start_ts_ms": req_start_ms,
-                    },
-                    ts_ms=now_ms,
+            if local_sig_before == rest_sig:
+                self._emit_checksum_matched(
+                    tok,
+                    book_obj_before,
+                    top_n=top_n,
+                    req_start_ms=req_start_ms,
+                    now_ms=now_ms,
                 )
                 return "matched"
 
-            # Confirmed mismatch with zero intervening WS updates -> taint & freeze, NEVER overwrite with stale REST!
-            self.stats["checksum_mismatch"] += 1
-            from_ts = book_obj_before.last_ok_ts_ms or book_obj_before.last_ts_ms
-            if not book_obj_before.tainted:
-                book_obj_before.tainted = True
-                self._write_event(
-                    "book_taint",
-                    {
-                        "asset_id": tok,
-                        "tainted": True,
-                        "from_ts_ms": from_ts,
-                        "reason": "checksum_mismatch",
-                    },
-                    ts_ms=now_ms,
-                )
-            book_obj_before.frozen_for_resync = True
-            self._pending_resync_tokens.add(tok)
-            self._resync_event.set()
-            self._write_event(
-                "checksum_result",
-                {
-                    "asset_id": tok,
-                    "matched": False,
-                    "status": "mismatch",
-                    "top_n": top_n,
-                    "from_ts_ms": from_ts,
-                    "request_start_ts_ms": req_start_ms,
-                },
-                ts_ms=now_ms,
+            self._emit_checksum_mismatch(
+                tok,
+                book_obj_before,
+                top_n=top_n,
+                req_start_ms=req_start_ms,
+                now_ms=now_ms,
             )
             return "mismatch"
         return "skipped_inflight_delta"
+
+    async def _verify_chunk_checksum(
+        self,
+        client: PolymarketReadOnlyClient,
+        chunk: list[str],
+        top_n: int,
+    ) -> None:
+        """Verify a chunk of tokens against POST /books with per-token barrier and 1 retry."""
+        pending = list(chunk)
+        for attempt in range(2):
+            if not pending or self._stop_event.is_set():
+                return
+            captured: list[tuple[str, LiveOrderBookState, int, int, Any]] = []
+            for tok in pending:
+                book_obj_before = self._books.get(tok)
+                if book_obj_before is None or book_obj_before.last_ts_ms == 0:
+                    if attempt > 0:
+                        self._emit_checksum_skipped(
+                            tok,
+                            top_n=top_n,
+                            now_ms=int(time.time() * 1000),
+                            book_replaced=True,
+                        )
+                    continue
+                captured.append(
+                    (
+                        tok,
+                        book_obj_before,
+                        self._ws_epoch,
+                        book_obj_before.delta_seq,
+                        book_obj_before.snapshot(top_n=top_n).top_n_signature(top_n),
+                    )
+                )
+            if not captured:
+                return
+
+            batch_tokens = [item[0] for item in captured]
+            req_start_ms = int(time.time() * 1000)
+            try:
+                rest_books = await client.get_books_batch(batch_tokens)
+            except Exception as exc:
+                for tok in batch_tokens:
+                    self._write_event("checksum_error", {"asset_id": tok, "error": str(exc)})
+                return
+            now_ms = int(time.time() * 1000)
+
+            retry_tokens: list[str] = []
+            for tok, book_obj_before, ws_epoch_before, seq_before, local_sig_before in captured:
+                book_obj_after = self._books.get(tok)
+                ws_epoch_after = self._ws_epoch
+                seq_after = book_obj_before.delta_seq
+
+                if book_obj_after is not book_obj_before or ws_epoch_after != ws_epoch_before:
+                    self._emit_checksum_skipped(
+                        tok,
+                        top_n=top_n,
+                        now_ms=now_ms,
+                        req_start_ms=req_start_ms,
+                        seq_before=seq_before,
+                        seq_after=seq_after,
+                        ws_epoch_before=ws_epoch_before,
+                        ws_epoch_after=ws_epoch_after,
+                        book_replaced=book_obj_after is not book_obj_before,
+                    )
+                    continue
+
+                if seq_after != seq_before:
+                    if attempt == 0:
+                        retry_tokens.append(tok)
+                    else:
+                        self._emit_checksum_skipped(
+                            tok,
+                            top_n=top_n,
+                            now_ms=now_ms,
+                            req_start_ms=req_start_ms,
+                            seq_before=seq_before,
+                            seq_after=seq_after,
+                        )
+                    continue
+
+                rest_snap = rest_books.get(tok)
+                if rest_snap is None:
+                    self._write_event(
+                        "checksum_error",
+                        {"asset_id": tok, "error": "missing_from_batch_books_404"},
+                        ts_ms=now_ms,
+                    )
+                    continue
+
+                rest_sig = rest_snap.top_n_signature(top_n)
+                if local_sig_before == rest_sig:
+                    self._emit_checksum_matched(
+                        tok,
+                        book_obj_before,
+                        top_n=top_n,
+                        req_start_ms=req_start_ms,
+                        now_ms=now_ms,
+                    )
+                elif attempt == 0:
+                    retry_tokens.append(tok)
+                else:
+                    self._emit_checksum_mismatch(
+                        tok,
+                        book_obj_before,
+                        top_n=top_n,
+                        req_start_ms=req_start_ms,
+                        now_ms=now_ms,
+                    )
+            pending = retry_tokens
 
     async def _run_checksum_batch(
         self,
@@ -1246,18 +1522,33 @@ class ReadOnlyBookRecorder:
         tokens: list[str],
         top_n: int,
     ) -> None:
-        sem = asyncio.Semaphore(10)
+        if not hasattr(client, "get_books_batch"):
+            sem = asyncio.Semaphore(10)
 
-        async def _worker(tok: str) -> None:
+            async def _worker(tok: str) -> None:
+                if self._stop_event.is_set():
+                    return
+                async with sem:
+                    try:
+                        await self._verify_token_checksum(client, tok, top_n)
+                    except Exception as exc:
+                        self._write_event("checksum_error", {"asset_id": tok, "error": str(exc)})
+
+            await asyncio.gather(*(_worker(tok) for tok in tokens), return_exceptions=True)
+            return
+
+        init_tokens = [
+            tok
+            for tok in tokens
+            if (bk := self._books.get(tok)) is not None and bk.last_ts_ms != 0
+        ]
+        for idx in range(0, len(init_tokens), 50):
             if self._stop_event.is_set():
-                return
-            async with sem:
-                try:
-                    await self._verify_token_checksum(client, tok, top_n)
-                except Exception as exc:
-                    self._write_event("checksum_error", {"asset_id": tok, "error": str(exc)})
-
-        await asyncio.gather(*(_worker(tok) for tok in tokens), return_exceptions=True)
+                break
+            if idx > 0:
+                await asyncio.sleep(0.1)
+            chunk = init_tokens[idx : idx + 50]
+            await self._verify_chunk_checksum(client, chunk, top_n)
 
     async def _rest_checksum_loop(self, client: PolymarketReadOnlyClient) -> None:
         """§4.1 60s REST /book Top-5 bounded-concurrency checksum loop with fixed deadline (R2-H4)."""
@@ -1333,9 +1624,6 @@ class ReadOnlyBookRecorder:
                     "book_snapshot",
                     {
                         "source": "ws_resync" if was_resync else "ws",
-                        "exch_ts": msg.get("timestamp"),
-                        "raw_event_type": msg.get("event_type"),
-                        "ws_epoch": self._ws_epoch,
                         **serialize_book_snapshot(
                             st.snapshot(top_n=self._top_n_record),
                             top_n=self._top_n_record,
@@ -1351,7 +1639,6 @@ class ReadOnlyBookRecorder:
                 changes = msg.get("price_changes") or msg.get("changes") or []
                 default_asset = str(msg.get("asset_id") or "")
                 msg_hash = str(msg.get("hash") or "")
-                exch_ts = msg.get("timestamp")
                 recorded_changes: list[dict[str, Any]] = []
                 for ch in changes:
                     if not isinstance(ch, dict):
@@ -1377,8 +1664,6 @@ class ReadOnlyBookRecorder:
                             "side": side,
                             "price": str(price),
                             "size": str(size),
-                            "hash": ch_hash,
-                            "exch_ts": ch.get("timestamp") if ch.get("timestamp") is not None else exch_ts,
                         }
                     )
                 if recorded_changes:
@@ -1386,10 +1671,6 @@ class ReadOnlyBookRecorder:
                         "book_delta",
                         {
                             "changes": recorded_changes,
-                            "exch_ts": exch_ts,
-                            "book_hash": msg_hash,
-                            "raw_event_type": msg.get("event_type"),
-                            "ws_epoch": self._ws_epoch,
                         },
                         ts_ms=now_ms,
                     )
@@ -1405,12 +1686,13 @@ class ReadOnlyBookRecorder:
                         {
                             "asset_id": aid,
                             "new_tick_size": str(new_tick),
-                            "exch_ts": msg.get("timestamp"),
-                            "raw_event_type": msg.get("event_type"),
-                            "ws_epoch": self._ws_epoch,
                         },
                         ts_ms=now_ms,
                     )
+
+            elif ev_type == "last_trade_price":
+                continue
+
             else:
                 # Lossless recording of unrecognized WS events (Codex B02 / R2-B2)
                 self._write_event(
@@ -1437,11 +1719,22 @@ class ReadOnlyBookRecorder:
             if not tokens:
                 continue
 
+            ws_sub_chunk = 100
             try:
-                async with websockets.connect(ws_url, ping_interval=None, open_timeout=15.0) as ws:
+                async with websockets.connect(
+                    ws_url,
+                    ping_interval=None,
+                    open_timeout=15.0,
+                    max_size=16 * 1024 * 1024,
+                ) as ws:
                     conn_ms = int(time.time() * 1000)
                     prev_epoch = self._ws_epoch
                     self._ws_epoch += 1
+                    stale_reconnect_toks = sorted(set(self._books) - set(tokens))
+                    if stale_reconnect_toks:
+                        for tok in stale_reconnect_toks:
+                            self._books.pop(tok, None)
+                        self._write_event("ws_unsubscribe", {"assets_ids": stale_reconnect_toks}, ts_ms=conn_ms)
                     if prev_epoch >= 1:
                         gap_from = self._last_ws_activity_ms or conn_ms
                         for st in self._books.values():
@@ -1457,9 +1750,27 @@ class ReadOnlyBookRecorder:
                         )
                     self._last_ws_activity_ms = conn_ms
 
-                    await ws.send(json.dumps({"assets_ids": tokens, "type": "market"}))
+                    # Polymarket CLOB WS drops initial `book` snapshots if a single subscribe frame >= 500 tokens;
+                    # chunk by 100 so every subscribed token receives its initial L2 snapshot.
+                    await ws.send(json.dumps({"assets_ids": tokens[:ws_sub_chunk], "type": "market"}))
+                    for idx in range(ws_sub_chunk, len(tokens), ws_sub_chunk):
+                        await asyncio.sleep(0.05)
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "assets_ids": tokens[idx : idx + ws_sub_chunk],
+                                    "operation": "subscribe",
+                                }
+                            )
+                        )
                     active_ws_tokens = set(tokens)
-                    self._write_event("ws_connected", {"tokens_count": len(tokens)}, ts_ms=conn_ms)
+                    sub_done_ms = int(time.time() * 1000)
+                    self._last_ws_activity_ms = sub_done_ms
+                    self._write_event(
+                        "ws_connected",
+                        {"tokens_count": len(tokens), "connect_start_ts_ms": conn_ms},
+                        ts_ms=sub_done_ms,
+                    )
                     last_ping_sent = 0.0
                     pending_ping_t0: float | None = None
                     max_rtt_s = self._cfg.pricing.ws_ping_max_rtt_ms / 1000.0
@@ -1472,22 +1783,43 @@ class ReadOnlyBookRecorder:
                             removed = sorted(active_ws_tokens - desired)
                             added = sorted(desired - active_ws_tokens)
                             if removed:
-                                await ws.send(json.dumps({"assets_ids": removed, "operation": "unsubscribe"}))
                                 for tok in removed:
                                     self._books.pop(tok, None)
+                                active_ws_tokens -= set(removed)
                                 self._write_event("ws_unsubscribe", {"assets_ids": removed})
+                                for idx in range(0, len(removed), ws_sub_chunk):
+                                    await ws.send(
+                                        json.dumps(
+                                            {
+                                                "assets_ids": removed[idx : idx + ws_sub_chunk],
+                                                "operation": "unsubscribe",
+                                            }
+                                        )
+                                    )
                             if added:
-                                await ws.send(json.dumps({"assets_ids": added, "operation": "subscribe"}))
+                                for idx in range(0, len(added), ws_sub_chunk):
+                                    if idx > 0:
+                                        await asyncio.sleep(0.05)
+                                    await ws.send(
+                                        json.dumps(
+                                            {
+                                                "assets_ids": added[idx : idx + ws_sub_chunk],
+                                                "operation": "subscribe",
+                                            }
+                                        )
+                                    )
+                                active_ws_tokens |= set(added)
                                 self._write_event("ws_subscribe", {"assets_ids": added})
-                            active_ws_tokens = desired
 
                         if self._resync_event.is_set() or self._pending_resync_tokens:
                             self._resync_event.clear()
                             resync_list = sorted(self._pending_resync_tokens & active_ws_tokens)
                             self._pending_resync_tokens.clear()
                             if resync_list:
-                                await ws.send(json.dumps({"assets_ids": resync_list, "operation": "unsubscribe"}))
-                                await ws.send(json.dumps({"assets_ids": resync_list, "operation": "subscribe"}))
+                                for idx in range(0, len(resync_list), ws_sub_chunk):
+                                    chunk_r = resync_list[idx : idx + ws_sub_chunk]
+                                    await ws.send(json.dumps({"assets_ids": chunk_r, "operation": "unsubscribe"}))
+                                    await ws.send(json.dumps({"assets_ids": chunk_r, "operation": "subscribe"}))
                                 self._write_event("ws_resubscribe", {"assets_ids": resync_list})
 
                         now_mono = time.monotonic()
@@ -1598,8 +1930,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--out-dir", default="data/recordings", help="Output directory for daily-rotated JSONL streams")
     parser.add_argument("--tag-slug", default="crypto", help="Gamma tag_slug filter (empty string for all)")
-    parser.add_argument("--max-events", type=int, default=200, help="Max active Gamma events to scan per refresh")
-    parser.add_argument("--max-tokens", type=int, default=200, help="Max unique CLOB token IDs to subscribe")
+    parser.add_argument("--max-events", type=int, default=300, help="Max active Gamma events to scan per refresh")
+    parser.add_argument("--max-tokens", type=int, default=1500, help="Max unique CLOB token IDs to subscribe")
     parser.add_argument("--duration-seconds", type=float, default=0.0, help="Run duration in seconds (0 = continuous)")
     parser.add_argument("--no-compress", action="store_true", help="Write plain .jsonl instead of .jsonl.gz")
     parser.add_argument("--adjacent-only", action="store_true", help="Subscribe only adjacent strike pairs")
@@ -1628,7 +1960,8 @@ def main(argv: list[str] | None = None) -> int:
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    sig_list = [signal.SIGINT, signal.SIGTERM] + ([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])
+    for sig in sig_list:
         try:
             loop.add_signal_handler(sig, recorder.request_stop)
         except NotImplementedError:

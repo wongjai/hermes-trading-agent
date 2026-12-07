@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from decimal import Decimal
 import time
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import httpx
 
@@ -141,11 +141,12 @@ class PolymarketReadOnlyClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def _get_json(self, url: str, params: dict[str, Any] | None = None) -> Any:
+    async def _retry_json(self, send: Callable[[], Awaitable[httpx.Response]]) -> Any:
         last_err: Exception | None = None
+        resp: httpx.Response | None = None
         for attempt in range(self._max_retries):
             try:
-                resp = await self._client.get(url, params=params)
+                resp = await send()
                 if resp.status_code in (429, 500, 502, 503, 504):
                     if attempt + 1 < self._max_retries:
                         await asyncio.sleep(0.5 * (2**attempt))
@@ -158,8 +159,12 @@ class PolymarketReadOnlyClient:
                     await asyncio.sleep(0.5 * (2**attempt))
         if last_err is not None:
             raise last_err
+        assert resp is not None
         resp.raise_for_status()
         return resp.json()
+
+    async def _get_json(self, url: str, params: dict[str, Any] | None = None) -> Any:
+        return await self._retry_json(lambda: self._client.get(url, params=params))
 
     async def get_geoblock(self) -> dict[str, Any]:
         """§7.1 GET https://polymarket.com/api/geoblock."""
@@ -177,6 +182,25 @@ class PolymarketReadOnlyClient:
         """GET /book?token_id=... returning explicitly sorted OrderBookSnapshot."""
         payload = await self._get_json(f"{self._ep.clob_base_url}/book", params={"token_id": token_id})
         return parse_clob_book_payload(token_id, payload, received_ts_ms=int(time.time() * 1000))
+
+    async def get_books_batch(self, token_ids: list[str]) -> dict[str, OrderBookSnapshot]:
+        """Read-only POST /books batch query returning {asset_id: OrderBookSnapshot}."""
+        if not token_ids:
+            return {}
+        url = f"{self._ep.clob_base_url}/books"
+        body = [{"token_id": str(t)} for t in token_ids]
+        data = await self._retry_json(lambda: self._client.request("POST", url, json=body))
+        now_ms = int(time.time() * 1000)
+        out: dict[str, OrderBookSnapshot] = {}
+        if isinstance(data, list):
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                aid = str(item.get("asset_id") or "")
+                if not aid:
+                    continue
+                out[aid] = parse_clob_book_payload(aid, item, received_ts_ms=now_ms)
+        return out
 
     async def get_clob_market(self, condition_id: str) -> dict[str, Any]:
         return dict(await self._get_json(f"{self._ep.clob_base_url}/markets/{condition_id}"))

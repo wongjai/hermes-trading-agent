@@ -285,7 +285,11 @@ def run_historical_audit_on_events(
             clob_markets_by_cid=clob_markets_by_cid,
             ctf_onchain_by_cid=ctf_onchain_by_cid,
         )
-    s2 = discover_ladder_pairs(accepted_markets, adjacent_only=adjacent_only)
+    s2 = discover_ladder_pairs(
+        accepted_markets,
+        adjacent_only=adjacent_only,
+        allow_market_creation_window=True,
+    )
     outcomes = [evaluate_pair_settlement(p) for p in s2.pairs]
 
     clean_verdict, clean_mm = summarize_clusters(outcomes, cfg=cfg, conservative=False)
@@ -550,7 +554,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input-jsonl", default=None, help="Load cached Gamma events JSONL instead of fetching")
     parser.add_argument("--save-events-jsonl", default=None, help="Save fetched Gamma events JSONL for reproducible replay")
     parser.add_argument("--tag-slug", default="crypto", help="Gamma tag_slug filter (empty string for all tags)")
-    parser.add_argument("--max-events", type=int, default=400, help="Max closed Gamma events to fetch")
+    parser.add_argument("--max-events", type=int, default=600, help="Max closed Gamma events to fetch")
     parser.add_argument("--offset-start", type=int, default=0, help="Starting offset for Gamma pagination")
     parser.add_argument("--holdout-cutoff-utc", default=None, help="Optional ISO-8601 UTC cutoff for temporal holdout")
     parser.add_argument("--as-of-utc", default=None, help="Reference UTC timestamp for expired/min-age checks")

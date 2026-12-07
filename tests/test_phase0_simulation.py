@@ -26,6 +26,7 @@ from poly_arb.phase0.gate0b_simulator import (
     load_recorded_events_with_stats,
     main as gate0b_main,
     run_gate0b_simulation,
+    run_gate0b_simulation_from_files,
 )
 from poly_arb.phase0.historical_audit import run_historical_audit_on_events
 from poly_arb.slow.template_verifier import ParserFreezeError, write_freeze_manifest
@@ -599,9 +600,16 @@ async def test_book_recorder_freeze_header_causal_seq_lossless_ip_redaction_and_
         assert key in sess
     assert sess["freeze_verified"] is True
 
+    metas = [e for e in events if e["type"] == "meta_snapshot"]
+    assert metas
+    is_v2 = metas[0]["data"].get("schema_version") == 2
+
     seqs = [e["seq"] for e in events]
     assert seqs == list(range(1, len(events) + 1))
-    assert all("recv_mono_ns" in e and "ws_epoch" in e and "ts_ms" in e for e in events)
+    if is_v2:
+        assert all("recv_mono_ns" not in e and "ws_epoch" in e and "ts_ms" in e for e in events)
+    else:
+        assert all("recv_mono_ns" in e and "ws_epoch" in e and "ts_ms" in e for e in events)
 
     geo_evs = [e for e in events if e["type"] == "geoblock"]
     assert geo_evs
@@ -614,21 +622,39 @@ async def test_book_recorder_freeze_header_causal_seq_lossless_ip_redaction_and_
     assert len(snaps[0]["data"]["asks"]) == 26
 
     deltas = [e for e in events if e["type"] == "book_delta"]
-    assert int(deltas[0]["data"]["exch_ts"]) == t_ws + 100
-    assert deltas[0]["data"]["book_hash"] == "delta_h"
-    assert deltas[0]["data"]["raw_event_type"] == "price_change"
+    assert deltas
+    if is_v2:
+        assert "exch_ts" not in deltas[0]["data"]
+        assert "book_hash" not in deltas[0]["data"]
+        assert "raw_event_type" not in deltas[0]["data"]
+        assert deltas[0]["data"]["changes"][0]["asset_id"] == "n_a_ev_live_1"
+    else:
+        assert int(deltas[0]["data"]["exch_ts"]) == t_ws + 100
+        assert deltas[0]["data"]["book_hash"] == "delta_h"
+        assert deltas[0]["data"]["raw_event_type"] == "price_change"
 
     others = [e for e in events if e["type"] == "ws_other_event"]
-    assert len(others) == 1
-    assert others[0]["data"]["raw_event_type"] == "last_trade_price"
+    if is_v2:
+        assert len(others) == 0
+    else:
+        assert len(others) == 1
+        assert others[0]["data"]["raw_event_type"] == "last_trade_price"
 
-    metas = [e for e in events if e["type"] == "meta_snapshot"]
-    p0 = metas[0]["data"]["pairs"][0]
-    assert p0["description_a"] == _HOURLY_DESC
-    assert p0["description_b"] == _HOURLY_DESC
-    assert p0["ancillary_data_hash_a"]
-    assert p0["market_uid_a"]["condition_id"].startswith("0x1111")
-    assert "verified_at_ts_ms" in p0
+    if is_v2:
+        m0 = metas[0]["data"]
+        assert m0["active_pair_ids"]
+        assert m0["pair_defs"]
+        assert m0["market_defs"]
+        assert any(md["description"] == _HOURLY_DESC for md in m0["market_defs"])
+        assert any(md["condition_id"].startswith("0x1111") for md in m0["market_defs"])
+        assert "verified_at_ts_ms" in m0
+    else:
+        p0 = metas[0]["data"]["pairs"][0]
+        assert p0["description_a"] == _HOURLY_DESC
+        assert p0["description_b"] == _HOURLY_DESC
+        assert p0["ancillary_data_hash_a"]
+        assert p0["market_uid_a"]["condition_id"].startswith("0x1111")
+        assert "verified_at_ts_ms" in p0
     assert metas[0]["ts_ms"] >= metas[0]["data"]["request_start_ts_ms"]
 
     anoms = [e for e in events if e["type"] == "metadata_anomaly"]
@@ -1664,3 +1690,423 @@ def test_cx10_ws_ping_meta_freshness_determinism_pm1_unsub_and_bid_wake() -> Non
     assert b_bw["trades_executed"] == 3
     assert b_bw["risk_halted"] is True
     assert b_bw["risk_halt_reason"] == "peak_drawdown_halt"
+
+
+def _compact_pair_def(
+    pair_id: str,
+    *,
+    leg1_tok: str,
+    leg2_tok: str,
+    cluster_key: str = "btc-hourly|2026-12-02T00:00:00Z",
+    end_iso: str = "2026-12-02T00:00:00Z",
+    tick: str = "0.01",
+    min_sz: str = "5",
+    rules_hash_a: str = "r1",
+    rules_hash_b: str = "r2",
+) -> dict[str, Any]:
+    return {
+        "pair_id": pair_id,
+        "cluster_key": cluster_key,
+        "end_date_iso": end_iso,
+        "leg1_token_id": leg1_tok,
+        "leg2_token_id": leg2_tok,
+        "rules_hash_a": rules_hash_a,
+        "rules_hash_b": rules_hash_b,
+        "leg1_params": {
+            "minimum_tick_size": tick,
+            "minimum_order_size": min_sz,
+            "fee_rate_bps": 0,
+            "fees_enabled": False,
+            "fee_rate": "0",
+            "fee_exponent": "1",
+        },
+        "leg2_params": {
+            "minimum_tick_size": tick,
+            "minimum_order_size": min_sz,
+            "fee_rate_bps": 0,
+            "fees_enabled": False,
+            "fee_rate": "0",
+            "fee_exponent": "1",
+        },
+    }
+
+
+def _write_gzip_stream(path: Path, records: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+
+
+def test_gate0b_v2_compact_meta_snapshot_and_daily_rotation_replay(tmp_path: Path) -> None:
+    """Verify v2 compact meta_snapshot (pair_defs + active_pair_ids + oracle_states), session reset, and daily rotation."""
+    cfg = load_config()
+    day_ms = 86_400_000
+    t0 = 1_796_000_000_000  # 2026-11-30T...
+    end_iso = datetime.fromtimestamp((t0 + 3 * day_ms) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    p1_def = _compact_pair_def("p1", leg1_tok="T1", leg2_tok="T2", end_iso=end_iso)
+    p2_def = _compact_pair_def("p2", leg1_tok="T3", leg2_tok="T4", cluster_key="c2|e", end_iso=end_iso)
+
+    day1_records = [
+        {"type": "session_start", "seq": 1, "ts_ms": t0, "ws_epoch": 1, "data": {"run_id": "run_v2", "parser_sha256": "sha_v2", "freeze_verified": True}},
+        {"type": "geoblock", "seq": 2, "ts_ms": t0, "ws_epoch": 1, "data": {"blocked": False}},
+        {"type": "ws_ping", "seq": 3, "ts_ms": t0, "ws_epoch": 1, "data": {"rtt_ms": 40.0, "within_budget": True}},
+        {
+            "type": "meta_snapshot",
+            "seq": 4,
+            "ts_ms": t0,
+            "ws_epoch": 1,
+            "data": {
+                "schema_version": 2,
+                "request_start_ts_ms": t0,
+                "verified_at_ts_ms": t0,
+                "pair_defs": [p1_def],
+                "active_pair_ids": ["p1"],
+                "oracle_states": {},
+            },
+        },
+        {"type": "book_snapshot", "seq": 5, "ts_ms": t0, "ws_epoch": 1, "data": {"asset_id": "T1", "bids": [["0.40", "200", t0]], "asks": [["0.42", "200", t0]]}},
+        {"type": "book_snapshot", "seq": 6, "ts_ms": t0, "ws_epoch": 1, "data": {"asset_id": "T2", "bids": [["0.40", "200", t0]], "asks": [["0.42", "200", t0]]}},
+        {"type": "checksum_result", "seq": 7, "ts_ms": t0, "ws_epoch": 1, "data": {"asset_id": "T1", "matched": True}},
+        {"type": "checksum_result", "seq": 8, "ts_ms": t0, "ws_epoch": 1, "data": {"asset_id": "T2", "matched": True}},
+        # Second meta_snapshot omits pair_defs (already emitted) -> simulator must retain known_pair_defs["p1"]!
+        {
+            "type": "meta_snapshot",
+            "seq": 9,
+            "ts_ms": t0 + 40_000,
+            "ws_epoch": 1,
+            "data": {
+                "schema_version": 2,
+                "request_start_ts_ms": t0 + 40_000,
+                "verified_at_ts_ms": t0 + 40_000,
+                "pair_defs": [],
+                "active_pair_ids": ["p1"],
+                "oracle_states": {},
+            },
+        },
+        {"type": "ws_ping", "seq": 10, "ts_ms": t0 + 40_000, "ws_epoch": 1, "data": {"rtt_ms": 40.0, "within_budget": True}},
+    ]
+
+    t_day2 = t0 + day_ms
+    day2_records = [
+        {"type": "geoblock", "seq": 11, "ts_ms": t_day2, "ws_epoch": 1, "data": {"blocked": False}},
+        {"type": "ws_ping", "seq": 12, "ts_ms": t_day2, "ws_epoch": 1, "data": {"rtt_ms": 40.0, "within_budget": True}},
+        # Daily rotation file re-emits active pair_defs and settles p1 via oracle_states RESOLVED!
+        {
+            "type": "meta_snapshot",
+            "seq": 13,
+            "ts_ms": t_day2,
+            "ws_epoch": 1,
+            "data": {
+                "schema_version": 2,
+                "request_start_ts_ms": t_day2,
+                "verified_at_ts_ms": t_day2,
+                "pair_defs": [p1_def, p2_def],
+                "active_pair_ids": ["p1", "p2"],
+                "oracle_states": {
+                    "p1": {
+                        "oracle_status_a": "RESOLVED",
+                        "oracle_status_b": "RESOLVED",
+                        "proposed_yes_payout_a": "0",
+                        "proposed_yes_payout_b": "0",
+                        "raw_outcome_prices_a": ["0", "1"],
+                        "raw_outcome_prices_b": ["0", "1"],
+                    }
+                },
+            },
+        },
+        {"type": "book_snapshot", "seq": 14, "ts_ms": t_day2, "ws_epoch": 1, "data": {"asset_id": "T3", "bids": [["0.40", "200", t_day2]], "asks": [["0.42", "200", t_day2]]}},
+        {"type": "book_snapshot", "seq": 15, "ts_ms": t_day2, "ws_epoch": 1, "data": {"asset_id": "T4", "bids": [["0.40", "200", t_day2]], "asks": [["0.42", "200", t_day2]]}},
+        {"type": "checksum_result", "seq": 16, "ts_ms": t_day2, "ws_epoch": 1, "data": {"asset_id": "T3", "matched": True}},
+        {"type": "checksum_result", "seq": 17, "ts_ms": t_day2, "ws_epoch": 1, "data": {"asset_id": "T4", "matched": True}},
+        # New session_start clears known_pair_defs; p2 omitted from pair_defs on next snapshot must NOT trade!
+        {"type": "session_start", "seq": 1, "ts_ms": t_day2 + 1000, "ws_epoch": 2, "data": {"run_id": "run_v2_restart", "parser_sha256": "sha_v2", "freeze_verified": True}},
+        {"type": "geoblock", "seq": 2, "ts_ms": t_day2 + 1000, "ws_epoch": 2, "data": {"blocked": False}},
+        {"type": "ws_ping", "seq": 3, "ts_ms": t_day2 + 1000, "ws_epoch": 2, "data": {"rtt_ms": 40.0, "within_budget": True}},
+        {
+            "type": "meta_snapshot",
+            "seq": 4,
+            "ts_ms": t_day2 + 1000,
+            "ws_epoch": 2,
+            "data": {
+                "schema_version": 2,
+                "request_start_ts_ms": t_day2 + 1000,
+                "verified_at_ts_ms": t_day2 + 1000,
+                "pair_defs": [],
+                "active_pair_ids": ["p2"],
+                "oracle_states": {},
+            },
+        },
+        {"type": "ws_ping", "seq": 5, "ts_ms": t_day2 + 2000, "ws_epoch": 2, "data": {"rtt_ms": 40.0, "within_budget": True}},
+    ]
+
+    f1 = tmp_path / "stream_2026-11-30.jsonl.gz"
+    f2 = tmp_path / "stream_2026-12-01.jsonl.gz"
+    _write_gzip_stream(f1, day1_records)
+    _write_gzip_stream(f2, day2_records)
+
+    rep_stream = run_gate0b_simulation_from_files([f1, f2], cfg=cfg, p_m=Decimal("0.005"))
+    rep_mem = run_gate0b_simulation(load_recorded_events([f1, f2]), cfg=cfg, p_m=Decimal("0.005"))
+    assert rep_stream["scenarios"] == rep_mem["scenarios"]
+
+    b_lat = {(s["scenario"], s["latency_deduction"]): s for s in rep_stream["scenarios"]}[("baseline", True)]
+    assert b_lat["trades_executed"] == 2
+    assert b_lat["matured_positions"] == 1
+
+
+def test_gate0b_streaming_vs_inmemory_bit_for_bit_identical(tmp_path: Path) -> None:
+    """Streaming file replay MUST be bit-for-bit identical to in-memory replay across all complex mechanics."""
+    cfg = load_config()
+    day_ms = 86_400_000
+    t0 = 1_796_000_000_000
+    end_iso = datetime.fromtimestamp((t0 + 5 * day_ms) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    p_trade = _compact_pair_def("p_trade", leg1_tok="A1", leg2_tok="B1", cluster_key="c|1", end_iso=end_iso)
+    p_lat = _compact_pair_def("p_lat", leg1_tok="A2", leg2_tok="B2", cluster_key="c|2", end_iso=end_iso)
+    p_taint = _compact_pair_def("p_taint", leg1_tok="A3", leg2_tok="B3", cluster_key="c|3", end_iso=end_iso)
+    p_suspect = _compact_pair_def("p_susp", leg1_tok="A4", leg2_tok="B4", cluster_key="c|4", end_iso=end_iso)
+    all_defs = [p_trade, p_lat, p_taint, p_suspect]
+    all_pids = [d["pair_id"] for d in all_defs]
+
+    recs: list[dict[str, Any]] = []
+    seq = 0
+
+    def _add(rtype: str, ts_ms: int, data: dict[str, Any], ws_epoch: int = 1) -> None:
+        nonlocal seq
+        seq += 1
+        recs.append({"type": rtype, "seq": seq, "ts_ms": ts_ms, "ws_epoch": ws_epoch, "data": data})
+
+    _add("session_start", t0, {"run_id": "r_bit", "parser_sha256": "sha_bit", "freeze_verified": True})
+    _add("geoblock", t0, {"blocked": False})
+    _add("ws_ping", t0, {"rtt_ms": 100.0, "within_budget": True})
+    _add(
+        "meta_snapshot",
+        t0,
+        {
+            "schema_version": 2,
+            "request_start_ts_ms": t0,
+            "verified_at_ts_ms": t0,
+            "pair_defs": all_defs,
+            "active_pair_ids": all_pids,
+            "oracle_states": {},
+        },
+    )
+    for tok in ("A1", "B1", "A2", "B2", "A3", "B3", "A4", "B4"):
+        _add("checksum_result", t0, {"asset_id": tok, "matched": True})
+
+    # 1. p_trade: stable trade at t0 + 300ms (cost ~ 0.84)
+    _add("book_snapshot", t0, {"asset_id": "A1", "bids": [["0.40", "200", t0]], "asks": [["0.42", "200", t0]]})
+    _add("book_snapshot", t0, {"asset_id": "B1", "bids": [["0.40", "200", t0]], "asks": [["0.42", "200", t0]]})
+
+    # 2. p_suspect starts in no-arb zone (0.50 + 0.52 = 1.02 >= 1.00)
+    _add("book_snapshot", t0, {"asset_id": "A4", "bids": [["0.48", "200", t0]], "asks": [["0.50", "200", t0]]})
+    _add("book_snapshot", t0, {"asset_id": "B4", "bids": [["0.50", "200", t0]], "asks": [["0.52", "200", t0]]})
+
+    # 3. p_taint gets phantom asks at t0 + 500ms, retroactively tainted from t0 + 400ms at t0 + 10_000ms
+    _add("book_snapshot", t0 + 500, {"asset_id": "A3", "bids": [["0.40", "200", t0 + 500]], "asks": [["0.42", "200", t0 + 500]]})
+    _add("book_snapshot", t0 + 500, {"asset_id": "B3", "bids": [["0.40", "200", t0 + 500]], "asks": [["0.42", "200", t0 + 500]]})
+    _add("book_taint", t0 + 10_000, {"asset_id": "A3", "tainted": True, "from_ts_ms": t0 + 400, "reason": "checksum_mismatch"})
+
+    # 4. p_lat: ephemeral liquidity disappears within 450ms (0.42 + 0.52 = 0.94, below rapid-jump threshold) -> latency=True blocks, latency=False trades!
+    _add("book_snapshot", t0 + 35_000, {"asset_id": "A2", "bids": [["0.40", "200", t0 + 35_000]], "asks": [["0.42", "200", t0 + 35_000]]})
+    _add("book_snapshot", t0 + 35_000, {"asset_id": "B2", "bids": [["0.50", "200", t0 + 35_000]], "asks": [["0.60", "200", t0 + 35_000]]})
+    _add("ws_ping", t0 + 35_000, {"rtt_ms": 100.0, "within_budget": True})
+    _add("geoblock", t0 + 35_000, {"blocked": False})
+    _add("meta_snapshot", t0 + 35_000, {"schema_version": 2, "request_start_ts_ms": t0 + 35_000, "active_pair_ids": all_pids, "oracle_states": {}})
+    _add("book_delta", t0 + 36_000, {"changes": [{"asset_id": "B2", "side": "SELL", "price": "0.60", "size": "0"}, {"asset_id": "B2", "side": "SELL", "price": "0.52", "size": "200"}]})
+    _add("book_delta", t0 + 36_450, {"changes": [{"asset_id": "B2", "side": "SELL", "price": "0.52", "size": "0"}]})
+
+    # 5. p_suspect jumps into arb at t0 + 70_000 -> SUSPECT_HOLD trigger at +70_300, pre-trigger poll ignored, post-trigger releases!
+    _add("ws_ping", t0 + 70_000, {"rtt_ms": 100.0, "within_budget": True})
+    _add("geoblock", t0 + 70_000, {"blocked": False})
+    _add("meta_snapshot", t0 + 70_000, {"schema_version": 2, "request_start_ts_ms": t0 + 70_000, "active_pair_ids": all_pids, "oracle_states": {}})
+    for tok in ("A1", "B1", "A2", "B2", "A3", "B3", "A4", "B4"):
+        _add("checksum_result", t0 + 70_000, {"asset_id": tok, "matched": True})
+    _add("book_delta", t0 + 70_000, {"changes": [{"asset_id": "A4", "side": "SELL", "price": "0.40", "size": "200"}, {"asset_id": "B4", "side": "SELL", "price": "0.40", "size": "200"}]})
+    # Pre-trigger poll (request_start_ts_ms < t0 + 70_300)
+    _add("meta_snapshot", t0 + 71_000, {"schema_version": 2, "request_start_ts_ms": t0 + 70_100, "active_pair_ids": all_pids, "oracle_states": {}})
+    # Post-trigger poll releases into half-cap cooldown
+    _add("meta_snapshot", t0 + 72_000, {"schema_version": 2, "request_start_ts_ms": t0 + 71_500, "active_pair_ids": all_pids, "oracle_states": {}})
+
+    # 6. Settlement on p_trade & quarantine + bid collapse risk halt on p_susp
+    _add("settlement_confirmed", t0 + 110_000, {"pair_id": "p_trade", "a_s": "0", "b_s": "0", "payout_per_share": "1"})
+    _add("book_snapshot", t0 + 111_000, {"asset_id": "A4", "bids": [["0.01", "500", t0 + 111_000]], "asks": [["0.40", "200", t0 + 70_000]]})
+    _add("book_snapshot", t0 + 111_000, {"asset_id": "B4", "bids": [["0.01", "500", t0 + 111_000]], "asks": [["0.40", "200", t0 + 70_000]]})
+    _add("metadata_anomaly", t0 + 112_000, {"pair_id": "p_susp", "quarantine": True, "reasons": ["rules_changed"]})
+    _add("ws_ping", t0 + 113_000, {"rtt_ms": 100.0, "within_budget": True})
+
+    mid = len(recs) // 2
+    f1 = tmp_path / "stream_2026-11-30.jsonl.gz"
+    f2 = tmp_path / "stream_2026-12-01.jsonl.gz"
+    _write_gzip_stream(f1, recs[:mid])
+    _write_gzip_stream(f2, recs[mid:])
+
+    loaded_recs, load_stats = load_recorded_events_with_stats([f1, f2])
+    rep_mem = run_gate0b_simulation(loaded_recs, cfg=cfg, p_m=Decimal("0.005"), load_stats=load_stats)
+    rep_stream = run_gate0b_simulation_from_files([f1, f2], cfg=cfg, p_m=Decimal("0.005"))
+
+    assert rep_stream["verdict"] == rep_mem["verdict"]
+    assert rep_stream["reason"] == rep_mem["reason"]
+    assert rep_stream["records_replayed"] == rep_mem["records_replayed"]
+    assert rep_stream["load_stats"] == rep_mem["load_stats"]
+    assert rep_stream["stream_parser_sha256"] == rep_mem["stream_parser_sha256"]
+    assert rep_stream["stream_freeze_verified"] == rep_mem["stream_freeze_verified"]
+    assert rep_stream["scenarios"] == rep_mem["scenarios"]
+
+    by_key = {(s["scenario"], s["latency_deduction"]): s for s in rep_stream["scenarios"]}
+    assert by_key[("baseline", True)]["suspect_hold_triggers"] == 1
+    assert by_key[("baseline", True)]["matured_positions"] == 1
+    assert by_key[("baseline", False)]["trades_executed"] > by_key[("baseline", True)]["trades_executed"]
+
+
+def test_gate0b_streaming_20k_book_deltas_speed_benchmark(tmp_path: Path) -> None:
+    """Benchmark: 20,000 book_delta events replayed across all 6 scenarios MUST complete in < 2.0s."""
+    cfg = load_config()
+    t0 = 1_796_000_000_000
+    end_iso = datetime.fromtimestamp((t0 + 2 * 86_400_000) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    p1 = _compact_pair_def("p_bench", leg1_tok="TB1", leg2_tok="TB2", end_iso=end_iso)
+
+    gz_path = tmp_path / "stream_2026-11-30.jsonl.gz"
+    seq = 0
+
+    def _row(rtype: str, ts_ms: int, data: dict[str, Any]) -> str:
+        nonlocal seq
+        seq += 1
+        return json.dumps({"type": rtype, "seq": seq, "ts_ms": ts_ms, "ws_epoch": 1, "data": data}, separators=(",", ":")) + "\n"
+
+    with gzip.open(gz_path, "wt", encoding="utf-8") as fh:
+        fh.write(_row("session_start", t0, {"run_id": "bench", "parser_sha256": "sha_b", "freeze_verified": True}))
+        fh.write(_row("geoblock", t0, {"blocked": False}))
+        fh.write(_row("ws_ping", t0, {"rtt_ms": 50.0, "within_budget": True}))
+        fh.write(
+            _row(
+                "meta_snapshot",
+                t0,
+                {
+                    "schema_version": 2,
+                    "request_start_ts_ms": t0,
+                    "verified_at_ts_ms": t0,
+                    "pair_defs": [p1],
+                    "active_pair_ids": ["p_bench"],
+                    "oracle_states": {},
+                },
+            )
+        )
+        fh.write(_row("book_snapshot", t0, {"asset_id": "TB1", "bids": [["0.48", "500", t0]], "asks": [["0.51", "500", t0]]}))
+        fh.write(_row("book_snapshot", t0, {"asset_id": "TB2", "bids": [["0.48", "500", t0]], "asks": [["0.51", "500", t0]]}))
+        fh.write(_row("checksum_result", t0, {"asset_id": "TB1", "matched": True}))
+        fh.write(_row("checksum_result", t0, {"asset_id": "TB2", "matched": True}))
+
+        for i in range(1, 20_001):
+            ts_i = t0 + i * 20
+            if i % 500 == 0:
+                fh.write(_row("ws_ping", ts_i, {"rtt_ms": 50.0, "within_budget": True}))
+                fh.write(_row("geoblock", ts_i, {"blocked": False}))
+                fh.write(_row("meta_snapshot", ts_i, {"schema_version": 2, "request_start_ts_ms": ts_i, "active_pair_ids": ["p_bench"], "oracle_states": {}}))
+                fh.write(_row("checksum_result", ts_i, {"asset_id": "TB1", "matched": True}))
+                fh.write(_row("checksum_result", ts_i, {"asset_id": "TB2", "matched": True}))
+            if i == 10_000:
+                # One genuine sub-$1.00 opportunity (0.45 + 0.51 = 0.96, below rapid-jump SUSPECT_HOLD threshold, lasts 3s)
+                fh.write(_row("book_delta", ts_i, {"changes": [{"asset_id": "TB1", "side": "SELL", "price": "0.45", "size": "200"}]}))
+            elif i == 10_150:
+                fh.write(_row("book_delta", ts_i, {"changes": [{"asset_id": "TB1", "side": "SELL", "price": "0.45", "size": "0"}]}))
+            elif 10_000 < i < 10_150:
+                # Shrinking ask size keeps first_seen_ts_ms stable so TB2 @ 0.51 stays >= 300ms stable
+                fh.write(_row("book_delta", ts_i, {"changes": [{"asset_id": "TB2", "side": "SELL", "price": "0.51", "size": str(200 - (i - 10_000))}]}))
+            else:
+                sz = str(100 + (i % 50))
+                fh.write(_row("book_delta", ts_i, {"changes": [{"asset_id": "TB2", "side": "SELL", "price": "0.51", "size": sz}]}))
+
+    t_start = time.perf_counter()
+    rep = run_gate0b_simulation_from_files([gz_path], cfg=cfg, p_m=Decimal("0.005"))
+    elapsed = time.perf_counter() - t_start
+
+    assert rep["records_replayed"] >= 20_200
+    assert elapsed < 2.0, f"20k book_delta replay took {elapsed:.3f}s (>= 2.0s)"
+    b_lat = {(s["scenario"], s["latency_deduction"]): s for s in rep["scenarios"]}[("baseline", True)]
+    assert b_lat["trades_executed"] == 1
+    print(f"[benchmark 20k book_deltas / 6 scenarios] elapsed={elapsed:.3f}s")
+
+
+def test_review_regressions_quarantined_list_resolved_ahead_and_nonmonotonic_ts(tmp_path: Path) -> None:
+    """Verify meta_snapshot quarantined_pairs, A=RESOLVED(YES) ahead of B=UNRESOLVED, and non-monotonic ts_ms fallback."""
+    cfg = load_config()
+    t0 = 1_796_600_000_000
+    end_iso = "2026-12-08T00:00:00Z"
+    fee_free_params = {
+        "minimum_tick_size": "0.01",
+        "minimum_order_size": "5",
+        "fee_rate_bps": 0,
+        "fees_enabled": False,
+        "fee_rate": "0",
+        "fee_exponent": "1",
+    }
+    p_def_q = {
+        "pair_id": "p_quar",
+        "cluster_key": "btc|2026-12-08T00:00:00Z",
+        "end_date_iso": end_iso,
+        "leg1_token_id": "Q1",
+        "leg2_token_id": "Q2",
+        "leg1_params": fee_free_params,
+        "leg2_params": fee_free_params,
+        "rules_hash_a": "rha",
+        "rules_hash_b": "rhb",
+    }
+    p_def_ahead = {
+        **p_def_q,
+        "pair_id": "p_ahead",
+        "leg1_token_id": "A1",
+        "leg2_token_id": "A2",
+    }
+
+    records = [
+        {"type": "session_start", "seq": 1, "ts_ms": t0, "ws_epoch": 1, "data": {"run_id": "r1", "freeze_verified": True, "parser_sha256": "abc"}},
+        {"type": "geoblock", "seq": 2, "ts_ms": t0 + 10, "ws_epoch": 1, "data": {"blocked": False}},
+        {"type": "ws_connected", "seq": 3, "ts_ms": t0 + 20, "ws_epoch": 1, "data": {"tokens_count": 4}},
+        {"type": "ws_ping", "seq": 4, "ts_ms": t0 + 30, "ws_epoch": 1, "data": {"rtt_ms": 20.0, "within_budget": True}},
+        {
+            "type": "meta_snapshot",
+            "seq": 5,
+            "ts_ms": t0 + 40,
+            "ws_epoch": 1,
+            "data": {
+                "schema_version": 2,
+                "request_start_ts_ms": t0 + 35,
+                "quarantined_pairs": ["p_quar"],
+                "pair_defs": [p_def_q, p_def_ahead],
+                "active_pair_ids": ["p_quar", "p_ahead"],
+                "oracle_states": {
+                    "p_ahead": {
+                        "oracle_status_a": "RESOLVED",
+                        "oracle_status_b": "UNRESOLVED",
+                        "raw_outcome_prices_a": ["1", "0"],
+                        "raw_outcome_prices_b": ["0.5", "0.5"],
+                    }
+                },
+            },
+        },
+        {"type": "book_snapshot", "seq": 6, "ts_ms": t0 + 100, "ws_epoch": 1, "data": {"source": "ws", "asset_id": "Q1", "bids": [["0.40", "200", t0]], "asks": [["0.45", "200", t0]]}},
+        {"type": "book_snapshot", "seq": 7, "ts_ms": t0 + 100, "ws_epoch": 1, "data": {"source": "ws", "asset_id": "Q2", "bids": [["0.40", "200", t0]], "asks": [["0.50", "200", t0]]}},
+        {"type": "book_snapshot", "seq": 8, "ts_ms": t0 + 100, "ws_epoch": 1, "data": {"source": "ws", "asset_id": "A1", "bids": [["0.40", "200", t0]], "asks": [["0.45", "200", t0]]}},
+        {"type": "book_snapshot", "seq": 9, "ts_ms": t0 + 100, "ws_epoch": 1, "data": {"source": "ws", "asset_id": "A2", "bids": [["0.40", "200", t0]], "asks": [["0.50", "200", t0]]}},
+        {"type": "checksum_result", "seq": 10, "ts_ms": t0 + 110, "ws_epoch": 1, "data": {"asset_id": "Q1", "matched": True}},
+        {"type": "checksum_result", "seq": 11, "ts_ms": t0 + 110, "ws_epoch": 1, "data": {"asset_id": "Q2", "matched": True}},
+        {"type": "checksum_result", "seq": 12, "ts_ms": t0 + 110, "ws_epoch": 1, "data": {"asset_id": "A1", "matched": True}},
+        {"type": "checksum_result", "seq": 13, "ts_ms": t0 + 110, "ws_epoch": 1, "data": {"asset_id": "A2", "matched": True}},
+        # Regressing ts_ms on seq=15 vs seq=14 tests Pass-1 non-monotonic ts_ms detection & exact fallback
+        {"type": "book_delta", "seq": 14, "ts_ms": t0 + 2_000, "ws_epoch": 1, "data": {"changes": [{"asset_id": "Q1", "side": "SELL", "price": "0.45", "size": "200"}]}},
+        {"type": "book_delta", "seq": 15, "ts_ms": t0 + 1_500, "ws_epoch": 1, "data": {"changes": [{"asset_id": "A1", "side": "SELL", "price": "0.45", "size": "200"}]}},
+    ]
+
+    fp = tmp_path / "stream_2026-12-07.jsonl.gz"
+    with gzip.open(fp, "wt", encoding="utf-8") as fh:
+        for r in records:
+            fh.write(json.dumps(r) + "\n")
+
+    rep_file = run_gate0b_simulation_from_files([fp], cfg=cfg, p_m=Decimal("0.005"), allow_standalone_dev=True)
+    rep_mem = run_gate0b_simulation(records, cfg=cfg, p_m=Decimal("0.005"), allow_standalone_dev=True)
+    assert rep_file["scenarios"] == rep_mem["scenarios"]
+    for sc in rep_file["scenarios"]:
+        assert sc["trades_executed"] == 0
+

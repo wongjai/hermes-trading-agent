@@ -1052,3 +1052,378 @@ def test_cx4_enrich_markets_with_clob_and_ctf_strictness() -> None:
     assert by_cid["0xcont_a"].oracle_state.no_payout == Decimal("0.25")
     assert by_cid["0xcont_b"].oracle_state.yes_payout == Decimal("0.25")
     assert by_cid["0xcont_b"].oracle_state.no_payout == Decimal("0.75")
+
+
+def test_all_timeframe_crypto_ladders_noon_daily_monthly_yearly_and_creation() -> None:
+    """Track 1: Verify daily noon close, daily touch, monthly touch, yearly 24h touch, and W_A subseteq W_B."""
+    cfg = load_config()
+
+    # 1. Daily Noon Close (sentence_kind="candle_end", closing at 12:00 ET (noon) & 00:00 (midnight))
+    noon_above_desc = (
+        'This market will resolve to "Yes" if the Binance 1 minute candle for BTC/USDT closing at 12:00 '
+        'in the ET timezone (noon) on the date specified in the title has a final "Close" price higher than '
+        'the price specified in the title. Otherwise, this market will resolve to "No".\n\n'
+        'The resolution source for this market is Binance, specifically the BTC/USDT "Close" prices '
+        'currently available at https://www.binance.com/en/trade/BTC_USDT with "1m" and "Candles" '
+        "selected on the top bar.\n\n"
+        "Please note that this market is about the price according to Binance BTC/USDT, not according "
+        "to other exchanges or trading pairs.\n\n"
+        "Price precision is determined by the number of decimal places in the source."
+    )
+    noon_below_desc = noon_above_desc.replace("higher than", "lower than")
+    midnight_desc = noon_above_desc.replace("12:00 in the ET timezone (noon)", "00:00 in the ET timezone (midnight)")
+    ev_noon = _make_event(
+        event_id="ev_noon",
+        slug="btc-multi-strikes-dec-7",
+        series_slug="btc-multi-strikes-weekly",
+        end_date="2026-12-07T17:00:00Z",
+        markets_spec=[
+            ("0xn1", "Will the price of Bitcoin be above $49,000 on December 7?", noon_above_desc, ["0.2", "0.8"]),
+            ("0xn2", "Will the price of Bitcoin be above $48,000 on December 7?", noon_above_desc, ["0.4", "0.6"]),
+            ("0xn3", "Will the price of Bitcoin be below $45,000 on December 7, 2026?", noon_below_desc, ["0.3", "0.7"]),
+            ("0xn4", "Will the price of Bitcoin be below $46,000 on December 7, 2026?", noon_below_desc, ["0.5", "0.5"]),
+        ],
+    )
+    s1_noon = filter_gamma_events_stage1([ev_noon], chain_cfg=cfg.chain, mode="live")
+    s2_noon = discover_ladder_pairs(s1_noon.accepted)
+    assert s2_noon.parsed_markets == 4
+    assert len(s2_noon.pairs) == 2
+    noon_upper = [p for p in s2_noon.pairs if p.parsed_a.comparator.value == ">"][0]
+    assert noon_upper.parsed_a.sentence_kind == "candle_end"
+    assert noon_upper.parsed_a.strike == Decimal("49000")
+    assert noon_upper.parsed_b.strike == Decimal("48000")
+    assert noon_upper.parsed_a.window_start_utc == "2026-12-07T16:59:00Z"
+    assert noon_upper.parsed_a.window_end_utc == "2026-12-07T17:00:00Z"
+
+    ev_mid = _make_event(
+        event_id="ev_midnight",
+        slug="btc-midnight",
+        series_slug="btc-multi-strikes-weekly",
+        end_date="2026-12-07T05:00:00Z",
+        markets_spec=[
+            ("0xmn1", "Will the price of Bitcoin be above $48,000 on December 7?", midnight_desc, ["0.4", "0.6"]),
+            ("0xmn2", "Will the price of Bitcoin be above $47,000 on December 7?", midnight_desc, ["0.5", "0.5"]),
+        ],
+    )
+    s1_mid = filter_gamma_events_stage1([ev_mid], chain_cfg=cfg.chain, mode="live")
+    res_mid = parse_market_template(s1_mid.accepted[0])
+    assert res_mid.ok and res_mid.template is not None
+    assert res_mid.template.window_start_utc == "2026-12-07T04:59:00Z"
+    assert res_mid.template.window_end_utc == "2026-12-07T05:00:00Z"
+
+    # 2. Daily Touch (asset name + (SYM), period inside "No.", batch-created FIXED createdAt jitter)
+    daily_touch_high = (
+        'This market will immediately resolve to "Yes" if any Binance 1-minute candle for Bitcoin (BTC/USDT) '
+        'on the date specified in the title, between 12:00 AM ET and 11:59 PM ET has a final "High" price '
+        'equal to or greater than the price specified in the title. Otherwise, this market will resolve to "No."\n\n'
+        'The resolution source for this market is Binance, specifically the BTC/USDT "High" prices available at '
+        'https://www.binance.com/en/trade/BTC_USDT, with the chart settings on "1m" candles selected on the top bar.\n\n'
+        "Please note that the outcome of this market depends solely on the price data from the Binance BTC/USDT "
+        "trading pair. Prices from other exchanges, different trading pairs, or spot markets will not be considered "
+        "for the resolution of this market."
+    )
+    daily_touch_low = daily_touch_high.replace('"High"', '"Low"').replace("equal to or greater than", "equal to or lower than")
+    ev_daily = _make_event(
+        event_id="ev_daily_touch",
+        slug="btc-daily-dec-6",
+        series_slug="bitcoin-hit-price-daily",
+        end_date="2026-12-07T05:00:00Z",
+        created_at="2026-12-06T05:00:01Z",
+        markets_spec=[
+            ("0xdt1", "Will Bitcoin reach $52,000 on December 6?", daily_touch_high, ["0.2", "0.8"]),
+            ("0xdt2", "Will Bitcoin reach $50,000 on December 6?", daily_touch_high, ["0.4", "0.6"]),
+            ("0xdt3", "Will Bitcoin dip to $44,000 on December 6?", daily_touch_low, ["0.3", "0.7"]),
+            ("0xdt4", "Will Bitcoin dip to $42,000 on December 6?", daily_touch_low, ["0.1", "0.9"]),
+        ],
+    )
+    ev_daily["markets"][1]["createdAt"] = "2026-12-06T05:00:05Z"
+    ev_daily["markets"][3]["createdAt"] = "2026-12-06T05:00:08Z"
+    s1_daily = filter_gamma_events_stage1([ev_daily], chain_cfg=cfg.chain, mode="live")
+    s2_daily = discover_ladder_pairs(s1_daily.accepted)
+    assert s2_daily.parsed_markets == 4
+    assert len(s2_daily.pairs) == 2
+    for p in s2_daily.pairs:
+        assert p.parsed_a.window_start_utc == "2026-12-06T05:00:00Z"
+        assert p.parsed_a.window_end_utc == "2026-12-07T04:59:00Z"
+
+    # 3. Monthly Touch (00:00 AM ET, comma before 'has a', missing year inferred from end_dt - 1s, February leap/non-leap)
+    monthly_touch_desc = (
+        'This market will immediately resolve to "Yes" if any Binance 1 minute candle for BTC/USDT '
+        "during the month specified in the title (from 00:00 AM ET on the first day to 11:59 PM ET on the last), "
+        'has a final High price equal to or greater than the price specified in the title. Otherwise, this market will resolve to "No."\n\n'
+        "The resolution source for this market is Binance, specifically the BTC/USDT High prices available at "
+        'https://www.binance.com/en/trade/BTC_USDT, with the chart settings on "1m" for one-minute candles selected on the top bar.\n\n'
+        "Please note that the outcome of this market depends solely on the price data from the Binance BTC/USDT "
+        "trading pair. Prices from other exchanges, different trading pairs, or spot markets will not be considered "
+        "for the resolution of this market."
+    )
+    ev_monthly = _make_event(
+        event_id="ev_monthly_touch",
+        slug="btc-monthly-dec",
+        series_slug="bitcoin-hit-price-monthly",
+        end_date="2027-01-01T05:00:00Z",
+        created_at="2026-12-01T07:23:00Z",
+        markets_spec=[
+            ("0xmt1", "Will Bitcoin reach $100,000 in December?", monthly_touch_desc, ["0.2", "0.8"]),
+            ("0xmt2", "Will Bitcoin reach $90,000 in December?", monthly_touch_desc, ["0.4", "0.6"]),
+        ],
+    )
+    ev_monthly["markets"][1]["createdAt"] = "2026-12-01T07:23:04Z"
+    s1_monthly = filter_gamma_events_stage1([ev_monthly], chain_cfg=cfg.chain, mode="live")
+    s2_monthly = discover_ladder_pairs(s1_monthly.accepted)
+    assert len(s2_monthly.pairs) == 1
+    assert s2_monthly.pairs[0].parsed_a.window_start_utc == "2026-12-01T05:00:00Z"
+    assert s2_monthly.pairs[0].parsed_a.window_end_utc == "2027-01-01T04:59:00Z"
+
+    ev_feb = _make_event(
+        event_id="ev_feb",
+        slug="btc-monthly-feb",
+        series_slug="bitcoin-hit-price-monthly",
+        end_date="2024-03-01T05:00:00Z",
+        created_at="2024-02-01T05:00:00Z",
+        markets_spec=[
+            ("0xfeb1", "Will Bitcoin reach $60,000 in February?", monthly_touch_desc, ["0.2", "0.8"]),
+            ("0xfeb2", "Will Bitcoin reach $55,000 in February?", monthly_touch_desc, ["0.4", "0.6"]),
+        ],
+    )
+    s1_feb = filter_gamma_events_stage1([ev_feb], chain_cfg=cfg.chain, mode="live")
+    s2_feb = discover_ladder_pairs(s1_feb.accepted)
+    assert len(s2_feb.pairs) == 1
+    assert s2_feb.pairs[0].parsed_a.window_start_utc == "2024-02-01T05:00:00Z"
+    assert s2_feb.pairs[0].parsed_a.window_end_utc == "2024-03-01T04:59:00Z"
+
+    # 4. Yearly / Explicit 24h Range Touch + wrapped URL/chart settings
+    yearly_24h_desc = (
+        'This market will immediately resolve to "Yes" if any Binance 1-minute candle for Ethereum (ETH/USDT) '
+        'between November 24, 2025, 14:00 and December 31, 2026, 23:59 in the ET timezone has a final "High" price '
+        'equal to or greater than the price specified in the title. Otherwise, this market will resolve to "No."\n\n'
+        'The resolution source for this market is Binance, specifically the ETH/USDT "High" prices available at:\n'
+        'https://www.binance.com/en/trade/ETH_USDT\nwith the chart settings on "1m" (one-minute candles) selected on the top bar.\n\n'
+        "Please note that the outcome of this market depends solely on the price data from the Binance ETH/USDT "
+        "trading pair. Prices from other exchanges, different trading pairs, or spot markets will not be considered "
+        "for the resolution of this market."
+    )
+    ev_yr24 = _make_event(
+        event_id="ev_yr24",
+        slug="eth-2026-24h",
+        series_slug="ethereum-hit-price-monthly",
+        end_date="2027-01-01T05:00:00Z",
+        created_at="2025-11-24T19:21:32Z",
+        markets_spec=[
+            ("0xy1", "Will Ethereum reach $10,000 by December 31, 2026?", yearly_24h_desc, ["0.1", "0.9"]),
+            ("0xy2", "Will Ethereum reach $8,000 by December 31, 2026?", yearly_24h_desc, ["0.2", "0.8"]),
+        ],
+    )
+    s1_yr24 = filter_gamma_events_stage1([ev_yr24], chain_cfg=cfg.chain, mode="live")
+    s2_yr24 = discover_ladder_pairs(s1_yr24.accepted)
+    assert len(s2_yr24.pairs) == 1
+    assert s2_yr24.pairs[0].parsed_a.window_start_utc == "2025-11-24T19:00:00Z"
+    assert s2_yr24.pairs[0].parsed_a.window_end_utc == "2027-01-01T04:59:00Z"
+
+    # 5. Market-Creation windows (D1 year, D2 month, D3 date range, D4 date) & strict W_A subseteq W_B
+    mc_year_desc = (
+        'This market will resolve to "Yes" if any Binance 1 minute candle for Bitcoin (BTC/USDT) '
+        'between the creation of this market through 11:59 PM ET on the last day of the year specified in the title '
+        'has a final "High" price equal to or greater than the price specified in the title. '
+        'Otherwise, this market will resolve to "No". Price action before this market\'s creation will not be considered.\n\n'
+        'The resolution source for this market is Binance, specifically the BTC/USDT "High" prices available at '
+        'https://www.binance.com/en/trade/BTC_USDT, with the chart settings on "1m" for one-minute candles selected on the top bar.\n\n'
+        "Please note that the outcome of this market depends solely on the price data from the Binance BTC/USDT "
+        "trading pair. Prices from other exchanges, different trading pairs, or spot markets will not be considered "
+        "for the resolution of this market."
+    )
+    ev_mc = _make_event(
+        event_id="ev_mc",
+        slug="btc-mc-yearly",
+        series_slug="bitcoin-hit-price-monthly",
+        end_date="2027-01-01T05:00:00Z",
+        markets_spec=[
+            # K=105k created LATER (July 15) => K=95k created EARLIER (June 8): W_A subseteq W_B -> VALID!
+            ("0xmc1", "Will Bitcoin reach $105,000 by December 31, 2026?", mc_year_desc, ["0.2", "0.8"]),
+            ("0xmc2", "Will Bitcoin reach $95,000 by December 31, 2026?", mc_year_desc, ["0.4", "0.6"]),
+            # K=85k created EVEN LATER (Aug 1): (105k => 85k) invalid because B(Aug 1) started AFTER A(July 15);
+            # (95k => 85k) invalid too!
+            ("0xmc3", "Will Bitcoin reach $85,000 by December 31, 2026?", mc_year_desc, ["0.6", "0.4"]),
+        ],
+    )
+    ev_mc["markets"][0]["createdAt"] = "2026-07-15T10:00:00Z"
+    ev_mc["markets"][1]["createdAt"] = "2026-06-08T01:48:14Z"
+    ev_mc["markets"][2]["createdAt"] = "2026-08-01T10:00:00Z"
+    s1_mc = filter_gamma_events_stage1([ev_mc], chain_cfg=cfg.chain, mode="live")
+    # Default False still rejects
+    assert len(discover_ladder_pairs(s1_mc.accepted).pairs) == 0
+    s2_mc = discover_ladder_pairs(s1_mc.accepted, allow_market_creation_window=True)
+    assert s2_mc.parsed_markets == 3
+    assert len(s2_mc.pairs) == 1
+    assert s2_mc.pairs[0].parsed_a.strike == Decimal("105000")
+    assert s2_mc.pairs[0].parsed_b.strike == Decimal("95000")
+    assert s2_mc.pairs[0].parsed_a.window_end_utc == "2027-01-01T04:59:00Z"
+
+    # D2 monthly low, D3 date range, D4 specific date market-creation windows
+    mc_month_low = mc_year_desc.replace(
+        "between the creation of this market through 11:59 PM ET on the last day of the year specified in the title",
+        "from the creation of this market through 11:59 PM ET on the last day of the month specified in the title",
+    ).replace('"High"', '"Low"').replace("equal to or greater than", "equal to or lower than")
+    mc_range_low = mc_month_low.replace(
+        "last day of the month specified in the title",
+        "last day of the date range specified in the title",
+    )
+    mc_date_high = mc_year_desc.replace(
+        "between the creation of this market through 11:59 PM ET on the last day of the year specified in the title",
+        "from the creation of this market until 11:59 PM ET on the date specified in the title",
+    )
+    ev_mc_variants = _make_event(
+        event_id="ev_mc_v",
+        slug="btc-mc-variants",
+        series_slug="bitcoin-hit-price-weekly",
+        end_date="2026-12-07T05:00:00Z",
+        markets_spec=[
+            ("0xmv1", "Will Bitcoin dip to $36,000 November 30-December 6?", mc_range_low, ["0.1", "0.9"]),
+            ("0xmv2", "Will Bitcoin dip to $38,000 November 30-December 6?", mc_range_low, ["0.2", "0.8"]),
+            ("0xmv3", "Will Bitcoin dip to $30,000 in December?", mc_month_low, ["0.1", "0.9"]),
+            ("0xmv4", "Will Bitcoin reach $60,000 on December 6?", mc_date_high, ["0.1", "0.9"]),
+        ],
+    )
+    ev_mc_variants["markets"][0]["createdAt"] = "2026-12-06T17:57:02Z"
+    ev_mc_variants["markets"][1]["createdAt"] = "2026-12-05T17:57:03Z"
+    s1_mv = filter_gamma_events_stage1([ev_mc_variants], chain_cfg=cfg.chain, mode="live")
+    s2_mv = discover_ladder_pairs(s1_mv.accepted, allow_market_creation_window=True)
+    assert s2_mv.parsed_markets == 4
+    assert len(s2_mv.pairs) == 1
+    assert s2_mv.pairs[0].parsed_a.strike == Decimal("36000")
+    assert s2_mv.pairs[0].parsed_b.strike == Decimal("38000")
+    assert s2_mv.pairs[0].parsed_a.window_end_utc == "2026-12-07T04:59:00Z"
+
+    # Trailing 'Price action before this market\'s creation...' MUST be rejected with FIXED window wording!
+    bad_fixed_tail = (
+        daily_touch_high.replace(
+            'Otherwise, this market will resolve to "No."',
+            'Otherwise, this market will resolve to "No". Price action before this market\'s creation will not be considered.',
+        )
+    )
+    ev_bad_tail = _make_event(
+        event_id="ev_bad_tail",
+        slug="bad-tail",
+        series_slug="bitcoin-hit-price-daily",
+        end_date="2026-12-07T05:00:00Z",
+        markets_spec=[
+            ("0xbt1", "Will Bitcoin reach $52,000 on December 6?", bad_fixed_tail, ["0.2", "0.8"]),
+            ("0xbt2", "Will Bitcoin reach $50,000 on December 6?", bad_fixed_tail, ["0.4", "0.6"]),
+        ],
+    )
+    s1_bt = filter_gamma_events_stage1([ev_bad_tail], chain_cfg=cfg.chain, mode="live")
+    assert parse_market_template(s1_bt.accepted[0], allow_market_creation_window=True).ok is False
+
+    # 6. MARKET_CREATION staggered <60s apart MUST NOT pair; FIXED >5m apart with B created after A MUST NOT pair
+    ev_stagger = _make_event(
+        event_id="ev_stagger",
+        slug="btc-mc-stagger",
+        series_slug="bitcoin-hit-price-monthly",
+        end_date="2027-01-01T05:00:00Z",
+        markets_spec=[
+            ("0xsg1", "Will Bitcoin reach $105,000 by December 31, 2026?", mc_year_desc, ["0.2", "0.8"]),
+            ("0xsg2", "Will Bitcoin reach $95,000 by December 31, 2026?", mc_year_desc, ["0.4", "0.6"]),
+        ],
+    )
+    ev_stagger["markets"][0]["createdAt"] = "2026-06-08T01:48:18Z"
+    ev_stagger["markets"][1]["createdAt"] = "2026-06-08T01:48:14Z"
+    s1_sg = filter_gamma_events_stage1([ev_stagger], chain_cfg=cfg.chain, mode="live")
+    assert len(discover_ladder_pairs(s1_sg.accepted, allow_market_creation_window=True).pairs) == 0
+
+    ev_fixed_late_b = _make_event(
+        event_id="ev_fixed_late_b",
+        slug="btc-fixed-late-b",
+        series_slug="bitcoin-hit-price-daily",
+        end_date="2026-12-07T05:00:00Z",
+        markets_spec=[
+            ("0xfl1", "Will Bitcoin reach $52,000 on December 6?", daily_touch_high, ["0.2", "0.8"]),
+            ("0xfl2", "Will Bitcoin reach $50,000 on December 6?", daily_touch_high, ["0.4", "0.6"]),
+        ],
+    )
+    ev_fixed_late_b["markets"][0]["createdAt"] = "2026-12-06T05:00:01Z"
+    ev_fixed_late_b["markets"][1]["createdAt"] = "2026-12-06T09:00:00Z"
+    s1_fl = filter_gamma_events_stage1([ev_fixed_late_b], chain_cfg=cfg.chain, mode="live")
+    assert len(discover_ladder_pairs(s1_fl.accepted).pairs) == 0
+
+    # 7. Unslashed HYPEUSDT symbol (hyperliquid-hit-price-monthly)
+    hype_desc = (
+        monthly_touch_desc.replace("BTC/USDT", "HYPEUSDT")
+        .replace("trade/BTC_USDT", "futures/HYPEUSDT")
+    )
+    ev_hype = _make_event(
+        event_id="ev_hype",
+        slug="hype-monthly-dec",
+        series_slug="hyperliquid-hit-price-monthly",
+        end_date="2027-01-01T05:00:00Z",
+        created_at="2026-12-01T07:23:00Z",
+        markets_spec=[
+            ("0xhy1", "Will Hyperliquid reach $92 in December?", hype_desc, ["0.2", "0.8"]),
+            ("0xhy2", "Will Hyperliquid reach $80 in December?", hype_desc, ["0.4", "0.6"]),
+        ],
+    )
+    s1_hy = filter_gamma_events_stage1([ev_hype], chain_cfg=cfg.chain, mode="live")
+    s2_hy = discover_ladder_pairs(s1_hy.accepted)
+    assert len(s2_hy.pairs) == 1
+    assert s2_hy.pairs[0].parsed_a.symbol_or_metric == "HYPEUSDT"
+
+    # 8. Review regression tests:
+    # (a) FIXED any_candle with same createdAt batch (2s apart) MUST reject if startDate_B is days later!
+    ev_late_sdate = _make_event(
+        event_id="ev_late_sdate",
+        slug="btc-late-sdate",
+        series_slug="bitcoin-hit-price-monthly",
+        end_date="2027-01-01T05:05:00Z",  # >1s buffer past midnight ET must still infer Dec 2026!
+        created_at="2026-12-01T07:23:00Z",
+        markets_spec=[
+            ("0xls1", "Will Bitcoin reach $100,000 in December?", monthly_touch_desc, ["0.2", "0.8"]),
+            ("0xls2", "Will Bitcoin reach $90,000 in December?", monthly_touch_desc, ["0.4", "0.6"]),
+        ],
+    )
+    ev_late_sdate["markets"][0]["startDate"] = "2026-12-01T07:23:00Z"
+    ev_late_sdate["markets"][1]["createdAt"] = "2026-12-01T07:23:02Z"
+    ev_late_sdate["markets"][1]["startDate"] = "2026-12-10T00:00:00Z"
+    s1_ls = filter_gamma_events_stage1([ev_late_sdate], chain_cfg=cfg.chain, mode="live")
+    p_ls0 = parse_market_template(s1_ls.accepted[0])
+    assert p_ls0.ok and p_ls0.template is not None
+    assert p_ls0.template.window_end_utc == "2027-01-01T04:59:00Z"  # Dec 2026, NOT Dec 2027!
+    assert len(discover_ladder_pairs(s1_ls.accepted).pairs) == 0
+
+    # (b) Secondary symbol / price_field / interval mismatch MUST reject
+    bad_sec_sym = monthly_touch_desc.replace("specifically the BTC/USDT", "specifically the ETHUSDT")
+    bad_sec_pf = noon_above_desc.replace('"Close" prices', '"High" prices')
+    bad_sec_iv = noon_above_desc.replace('with "1m"', 'with "1h"')
+    ev_sec_bad = _make_event(
+        event_id="ev_sec_bad",
+        slug="btc-sec-bad",
+        series_slug="bitcoin-daily",
+        end_date="2026-12-07T17:00:00Z",
+        markets_spec=[
+            ("0xsb1", "Will Bitcoin reach $100,000 in December?", bad_sec_sym, ["0.2", "0.8"]),
+            ("0xsb2", "Will the price of Bitcoin be above $48,000 on December 7?", bad_sec_pf, ["0.2", "0.8"]),
+            ("0xsb3", "Will the price of Bitcoin be above $46,000 on December 7?", bad_sec_iv, ["0.4", "0.6"]),
+        ],
+    )
+    s1_sb = filter_gamma_events_stage1([ev_sec_bad], chain_cfg=cfg.chain, mode="live")
+    for m_sb in s1_sb.accepted:
+        assert parse_market_template(m_sb).ok is False
+
+    # (c) Contradictory meridiem hint (12:00 AM ET (noon), 14:00 (noon), bare hour 4 ET) MUST reject
+    for bad_close in (
+        noon_above_desc.replace("12:00 in the ET timezone (noon)", "14:00 in the ET timezone (noon)"),
+        noon_above_desc.replace("12:00 in the ET timezone (noon)", "12:00 AM ET (noon)"),
+        noon_above_desc.replace("12:00 in the ET timezone (noon)", "4 ET"),
+    ):
+        ev_bc = _make_event(
+            event_id="ev_bc",
+            slug="btc-bc",
+            series_slug="bitcoin-daily",
+            end_date="2026-12-07T17:00:00Z",
+            markets_spec=[
+                ("0xbc1", "Will the price of Bitcoin be above $48,000 on December 7?", bad_close, ["0.2", "0.8"]),
+                ("0xbc2", "Will the price of Bitcoin be above $46,000 on December 7?", bad_close, ["0.4", "0.6"]),
+            ],
+        )
+        s1_bc = filter_gamma_events_stage1([ev_bc], chain_cfg=cfg.chain, mode="live")
+        assert parse_market_template(s1_bc.accepted[0]).ok is False
+
+

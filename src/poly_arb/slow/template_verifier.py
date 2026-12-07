@@ -31,6 +31,7 @@ DETERMINISTIC VERIFICATION RULES (§3.1 Stage 2):
 from __future__ import annotations
 
 import argparse
+import calendar
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -161,7 +162,12 @@ _KNOWN_EXCHANGE_RE = re.compile(
 )
 
 # --- Trading pair / symbol extraction ---
-_PAIR_SYMBOL_RE = re.compile(r"\b([A-Z]{2,10}/[A-Z]{2,10})\b")
+_SYM_TOKEN = (
+    r"(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{2,10}/(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{2,10}"
+    r"|(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{2,10}USDT"
+)
+_PAIR_SYMBOL_RE = re.compile(rf"(?<![A-Za-z0-9])({_SYM_TOKEN})(?![A-Za-z0-9])", re.IGNORECASE)
+_ASSET_SYM_CAPTURE = rf"(?:[A-Za-z0-9$.\- ]{{2,35}}?\s*\(\s*(?P<sym>{_SYM_TOKEN})\s*\)|(?P<sym2>{_SYM_TOKEN}))"
 
 # --- Price field & candle interval ---
 _INTERVAL_PATTERN = (
@@ -199,6 +205,8 @@ _TARGET_ALT = r"the\s+price\s+specified\s+in\s+the\s+title|\$?\d[\d,]*(?:\.\d+)?
 # --- Strict whitelisted time/date-range window specs (NO lazy `.+?`, R2-B1) ---
 _TIME_TOKEN = r"\d{1,2}(?::\d{2})?\s*(?:AM|PM)\s*(?:ET|EST|EDT|UTC|GMT)"
 _MDY_TIME_TOKEN = rf"{_MONTH_NAMES_PATTERN}\s+\d{{1,2}}(?:,\s*\d{{4}})?(?:,|\s+at|\s+)\s*{_TIME_TOKEN}"
+_MDY_24H_TOKEN = rf"{_MONTH_NAMES_PATTERN}\s+\d{{1,2}}(?:,\s*\d{{4}})?(?:,|\s+at|\s+)\s*\d{{1,2}}:\d{{2}}"
+_TZ_SUFFIX_TOKEN = r"(?:in\s+the\s+(?:ET|EST|EDT|UTC|GMT)\s+timezone|(?:ET|EST|EDT|UTC|GMT))"
 _TIME_ON_MDY_TOKEN = rf"{_TIME_TOKEN}\s+on\s+{_MONTH_NAMES_PATTERN}\s+\d{{1,2}}(?:,\s*\d{{4}})?"
 _ISO_TOKEN = r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?"
 _ENDPOINT_TOKEN = rf"(?:{_MDY_TIME_TOKEN}|{_TIME_ON_MDY_TOKEN}|{_ISO_TOKEN})"
@@ -207,12 +215,33 @@ _CANDLE_END_WSPEC_ALT = (
     rf"the\s+(?:time\s+and\s+date|date\s+and\s+time)\s+specified\s+in\s+the\s+title|"
     rf"{_MDY_TIME_TOKEN}|{_TIME_ON_MDY_TOKEN}|{_ISO_TOKEN}"
 )
+_CANDLE_CLOSING_AT_TIME_ALT = (
+    r"closing\s+at\s+\d{1,2}:\d{2}\s+in\s+the\s+(?:ET|EST|EDT|UTC|GMT)\s+timezone(?:\s*\((?:noon|midnight)\))?"
+    r"|closing\s+at\s+(?:\d{1,2}:\d{2}(?:\s*(?:AM|PM))?|\d{1,2}\s*(?:AM|PM))\s*(?:ET|EST|EDT|UTC|GMT)(?:\s*\((?:noon|midnight)\))?"
+)
+_CANDLE_CLOSING_WSPEC_ALT = (
+    rf"(?:{_CANDLE_CLOSING_AT_TIME_ALT})\s+on\s+"
+    rf"(?:the\s+date\s+specified\s+in\s+the\s+title|{_MONTH_NAMES_PATTERN}\s+\d{{1,2}}(?:,\s*\d{{4}})?)"
+)
+_CREATION_START_ALT = (
+    r"(?:from|between|since|starting)\s+"
+    r"(?:the\s+creation\s+of\s+this\s+market|market\s+creation|when\s+this\s+market\s+opens|this\s+market\s+opened)"
+)
+_CREATION_END_ALT = (
+    rf"{_ENDPOINT_TOKEN}"
+    rf"|{_MDY_24H_TOKEN}\s+{_TZ_SUFFIX_TOKEN}"
+    rf"|{_TIME_TOKEN}\s+on\s+the\s+(?:last\s+day\s+of\s+the\s+(?:year|month|date\s+range)|date)\s+specified\s+in\s+the\s+title"
+    rf"|{_TIME_TOKEN}\s+on\s+{_MONTH_NAMES_PATTERN}\s+\d{{1,2}}(?:,\s*\d{{4}})?"
+    rf"|{_TIME_TOKEN}"
+)
 _ANY_CANDLE_WSPEC_ALT = (
     rf"during\s+the\s+date\s+range\s+specified\s+in\s+the\s+title\s*\(\s*from\s+{_TIME_TOKEN}\s+on\s+the\s+first\s+date\s+to\s+{_TIME_TOKEN}\s+on\s+the\s+last(?:\s+date)?\s*\)|"
+    rf"during\s+the\s+month\s+specified\s+in\s+the\s+title\s*\(\s*from\s+{_TIME_TOKEN}\s+on\s+the\s+first\s+day\s+to\s+{_TIME_TOKEN}\s+on\s+the\s+last(?:\s+day)?\s*\)|"
+    rf"on\s+the\s+date\s+specified\s+in\s+the\s+title,?\s+between\s+{_TIME_TOKEN}\s+and\s+{_TIME_TOKEN}|"
     rf"from\s+{_ENDPOINT_TOKEN}\s+(?:to|through|until)\s+{_ENDPOINT_TOKEN}|"
     rf"between\s+{_ENDPOINT_TOKEN}\s+and\s+{_ENDPOINT_TOKEN}|"
-    rf"(?:from|since|starting)\s+(?:the\s+creation\s+of\s+this\s+market|market\s+creation|when\s+this\s+market\s+opens)\s+"
-    rf"(?:to|through|until)\s+(?:{_ENDPOINT_TOKEN}|{_TIME_TOKEN}\s+on\s+{_MONTH_NAMES_PATTERN}\s+\d{{1,2}}(?:,\s*\d{{4}})?|{_TIME_TOKEN})"
+    rf"between\s+{_MDY_24H_TOKEN}\s+and\s+{_MDY_24H_TOKEN}\s+{_TZ_SUFFIX_TOKEN}|"
+    rf"{_CREATION_START_ALT}\s+(?:to|through|until|and)\s+(?:{_CREATION_END_ALT})"
 )
 _EXPLICIT_PRICE_WSPEC_ALT = (
     rf"(?:that\s+ends\s+on|ending\s+on|on|at)\s+(?:{_CANDLE_END_WSPEC_ALT})|"
@@ -227,18 +256,30 @@ _YES_SENTENCE_CANDLE_END_RE = re.compile(
     rf'(?P<sym>[A-Z]{{2,10}}/[A-Z]{{2,10}})\s+(?P<interval>{_INTERVAL_PATTERN})\s+candle\s+'
     rf'(?:that\s+ends\s+on|ending\s+on|at)\s+(?P<wspec>{_CANDLE_END_WSPEC_ALT})\s+'
     rf'is\s+(?P<comp>{_ALL_COMP_ALT})\s+(?P<target>{_TARGET_ALT})\.'
-    rf'(?:\s+Otherwise,\s+(?:this\s+market|it)\s+will\s+resolve\s+to\s+"No"\.)?$',
+    rf'(?:\s+Otherwise,\s+(?:this\s+market|the\s+market|it)\s+will\s+resolve\s+to\s+"No\.?"\.?)?$',
+    re.IGNORECASE,
+)
+
+_YES_SENTENCE_CANDLE_END_CLOSING_RE = re.compile(
+    rf'^This\s+market\s+will\s+(?:immediately\s+)?resolve\s+to\s+"Yes"\s+if\s+'
+    rf'(?:the\s+)?(?P<exch>[A-Za-z0-9 .&/\'\-]{{2,40}}?)\s+(?P<interval>{_INTERVAL_PATTERN})\s+candle\s+'
+    rf'(?:for|of)\s+{_ASSET_SYM_CAPTURE}\s+'
+    rf'(?P<wspec>{_CANDLE_CLOSING_WSPEC_ALT})\s+'
+    rf'has\s+a\s+(?:final\s+)?"?(?P<pf>High|Low|Close|Open)"?\s+price\s+'
+    rf'(?P<comp>{_ALL_COMP_ALT})\s+(?P<target>{_TARGET_ALT})\.'
+    rf'(?:\s+Otherwise,\s+(?:this\s+market|the\s+market|it)\s+will\s+resolve\s+to\s+"No\.?"\.?)?$',
     re.IGNORECASE,
 )
 
 _YES_SENTENCE_ANY_CANDLE_RE = re.compile(
     rf'^This\s+market\s+will\s+(?:immediately\s+)?resolve\s+to\s+"Yes"\s+if\s+'
     rf'any\s+(?P<exch>[A-Za-z0-9 .&/\'\-]{{2,40}}?)\s+(?P<interval>{_INTERVAL_PATTERN})\s+candle\s+'
-    rf'(?:for|of)\s+(?P<sym>[A-Z]{{2,10}}/[A-Z]{{2,10}})\s+'
-    rf'(?P<wspec>{_ANY_CANDLE_WSPEC_ALT})\s+'
+    rf'(?:for|of)\s+{_ASSET_SYM_CAPTURE}\s+'
+    rf'(?P<wspec>{_ANY_CANDLE_WSPEC_ALT}),?\s+'
     rf'has\s+a\s+(?:final\s+)?"?(?P<pf>High|Low|Close|Open)"?\s+price\s+'
     rf'(?P<comp>{_ALL_COMP_ALT})\s+(?P<target>{_TARGET_ALT})\.'
-    rf'(?:\s+Otherwise,\s+(?:this\s+market|it)\s+will\s+resolve\s+to\s+"No"\.)?$',
+    rf'(?:\s+Otherwise,\s+(?:this\s+market|the\s+market|it)\s+will\s+resolve\s+to\s+"No\.?"\.?)?'
+    rf'(?P<creation_tail>\s+Price\s+action\s+before\s+this\s+market\'?s\s+creation\s+will\s+not\s+be\s+considered\.)?$',
     re.IGNORECASE,
 )
 
@@ -249,7 +290,7 @@ _YES_SENTENCE_EXPLICIT_PRICE_RE = re.compile(
     rf'"?(?P<pf>High|Low|Close|Open)"?(?:\s+price)?\s+'
     rf'(?P<wspec>{_EXPLICIT_PRICE_WSPEC_ALT})\s+'
     rf'is\s+(?P<comp>{_ALL_COMP_ALT})\s+(?P<target>{_TARGET_ALT})\.'
-    rf'(?:\s+Otherwise,\s+(?:this\s+market|it)\s+will\s+resolve\s+to\s+"No"\.)?$',
+    rf'(?:\s+Otherwise,\s+(?:this\s+market|the\s+market|it)\s+will\s+resolve\s+to\s+"No\.?"\.?)?$',
     re.IGNORECASE,
 )
 
@@ -276,8 +317,35 @@ _DESC_FROM_TO_TIME_RE = re.compile(
     r".*?\bto\s+(?P<h2>\d{1,2})(?::(?P<min2>\d{2}))?\s*(?P<ap2>AM|PM)\s*(?P<tz2>ET|EST|EDT|UTC|GMT)\b",
     re.IGNORECASE,
 )
+_DESC_BETWEEN_TIME_RE = re.compile(
+    rf"\bbetween\s+(?P<h1>\d{{1,2}})(?::(?P<min1>\d{{2}}))?\s*(?P<ap1>AM|PM)\s*(?P<tz1>ET|EST|EDT|UTC|GMT)\s+"
+    rf"and\s+(?P<h2>\d{{1,2}})(?::(?P<min2>\d{{2}}))?\s*(?P<ap2>AM|PM)\s*(?P<tz2>ET|EST|EDT|UTC|GMT)\b",
+    re.IGNORECASE,
+)
 _DUAL_ENDPOINT_RANGE_RE = re.compile(
     rf"^(?:from|between)\s+(?P<ep1>{_ENDPOINT_TOKEN})\s+(?:to|through|until|and)\s+(?P<ep2>{_ENDPOINT_TOKEN})$",
+    re.IGNORECASE,
+)
+_DUAL_24H_RANGE_RE = re.compile(
+    rf"^between\s+(?P<m1>{_MONTH_NAMES_PATTERN})\s+(?P<d1>\d{{1,2}})(?:,\s*(?P<y1>\d{{4}}))?(?:,|\s+at|\s+)\s*"
+    rf"(?P<h1>\d{{1,2}}):(?P<min1>\d{{2}})\s+and\s+"
+    rf"(?P<m2>{_MONTH_NAMES_PATTERN})\s+(?P<d2>\d{{1,2}})(?:,\s*(?P<y2>\d{{4}}))?(?:,|\s+at|\s+)\s*"
+    rf"(?P<h2>\d{{1,2}}):(?P<min2>\d{{2}})\s+(?:in\s+the\s+)?(?P<tz>ET|EST|EDT|UTC|GMT)(?:\s+timezone)?$",
+    re.IGNORECASE,
+)
+_CANDLE_CLOSING_AT_RE = re.compile(
+    rf"^closing\s+at\s+(?P<hour>\d{{1,2}})(?::(?P<minute>\d{{2}}))?\s*(?:(?P<ampm>AM|PM)\s*)?"
+    rf"(?:in\s+the\s+)?(?P<tz>ET|EST|EDT|UTC|GMT)(?:\s+timezone)?(?:\s*\((?P<hint>noon|midnight)\))?\s+on\s+"
+    rf"(?P<date_part>the\s+date\s+specified\s+in\s+the\s+title|{_MONTH_NAMES_PATTERN}\s+\d{{1,2}}(?:,\s*\d{{4}})?)$",
+    re.IGNORECASE,
+)
+_MONTH_IN_TITLE_RE = re.compile(
+    rf"\bin\s+(?P<month>{_MONTH_NAMES_PATTERN})(?:\s+(?P<year>\d{{4}}))?\b",
+    re.IGNORECASE,
+)
+_MDY_24H_WITH_TZ_RE = re.compile(
+    rf"\b(?P<month>{_MONTH_NAMES_PATTERN})\s+(?P<day>\d{{1,2}})(?:,\s*(?P<year>\d{{4}}))?(?:,|\s+at|\s+)\s*"
+    rf"(?P<hour>\d{{1,2}}):(?P<minute>\d{{2}})\s+(?:in\s+the\s+)?(?P<tz>ET|EST|EDT|UTC|GMT)(?:\s+timezone)?\b",
     re.IGNORECASE,
 )
 _MONTH_DAY_TIME_RE = re.compile(
@@ -306,17 +374,29 @@ _STRICT_URL_TOKEN = r"https?://[^\s\)\],;\"'>]+"
 _ALLOWED_SECONDARY_SENTENCE_RE = re.compile(
     rf"^(?:"
     rf"(?:The\s+)?resolution\s+source(?:\s+for\s+this\s+market)?\s+(?:is|will\s+be)\s+{_SAFE_SOURCE_NAME},\s+"
-    rf'specifically\s+(?:the\s+)?[A-Z]{{2,10}}/[A-Z]{{2,10}}\s+"?(?:High|Low|Close|Open)"?\s+prices?\s+'
-    rf"(?:(?:currently\s+)?available\s+)?at\s+{_STRICT_URL_TOKEN}"
-    rf"(?:,?\s+with\s+(?:the\s+chart\s+settings\s+on\s+\"?(?:{_INTERVAL_PATTERN})\"?\s+candles|"
-    rf"\"?(?:{_INTERVAL_PATTERN})\"?\s+and\s+\"?Candles\"?)\s+selected\s+on\s+the\s+top\s+bar)?\.?"
+    rf'specifically\s+(?:the\s+)?(?:{_SYM_TOKEN})\s+"?(?:High|Low|Close|Open)"?\s+prices?\s+'
+    rf"(?:(?:currently\s+)?available\s+)?at:?\s+{_STRICT_URL_TOKEN}"
+    rf"(?:,?\s+with\s+(?:"
+    rf'the\s+chart\s+settings\s+on\s+"?(?:{_INTERVAL_PATTERN})"?(?:\s+for\s+[A-Za-z0-9\-]+\s+candles|\s+candles|\s*\([A-Za-z0-9\-]+\s+candles\))|'
+    rf'the\s+chart\s+set\s+to\s+"?(?:{_INTERVAL_PATTERN})"?(?:\s*\([A-Za-z0-9\-]+\s+candles\))?|'
+    rf'"?(?:{_INTERVAL_PATTERN})"?\s+and\s+"?Candles"?'
+    rf")(?:\s+selected)?\s+on\s+the\s+top\s+bar)?\.?"
     rf"|(?:The\s+)?resolution\s+source(?:\s+for\s+this\s+market)?\s+(?:is|will\s+be)\s+{_SAFE_SOURCE_NAME}"
-    rf"(?:\s+(?:(?:currently\s+)?available\s+)?at\s+{_STRICT_URL_TOKEN})?\.?"
+    rf"(?:\s+(?:(?:currently\s+)?available\s+)?at:?\s+{_STRICT_URL_TOKEN})?\.?"
     rf"|Source:\s*{_STRICT_URL_TOKEN}\.?"
     rf"|Please\s+note\s+that\s+this\s+market\s+is\s+about\s+the\s+price\s+according\s+to\s+{_SAFE_SOURCE_NAME},\s+"
     rf"not\s+according\s+to\s+other\s+exchanges\s+or\s+trading\s+pairs\.?"
+    rf"|Please\s+note\s+that\s+the\s+outcome\s+of\s+this\s+market\s+depends\s+solely\s+on\s+the\s+price\s+data\s+"
+    rf"from\s+the\s+{_SAFE_SOURCE_NAME}\s+(?:{_SYM_TOKEN})\s+trading\s+pair\.?"
+    rf"|Prices\s+from\s+other\s+exchanges,\s+(?:different\s+)?trading\s+pairs,\s+or\s+spot\s+markets\s+"
+    rf"will\s+not\s+be\s+considered(?:\s+for\s+the\s+resolution\s+of\s+this\s+market)?\.?"
     rf"|Price\s+precision\s+is\s+determined\s+by\s+the\s+number\s+of\s+decimal\s+places\s+in\s+the\s+source\.?"
     rf")$",
+    re.IGNORECASE,
+)
+_SECONDARY_META_EXTRACT_RE = re.compile(
+    rf"specifically\s+(?:the\s+)?(?P<sym>{_SYM_TOKEN})\s+\"?(?P<pf>High|Low|Close|Open)\"?\s+prices?"
+    rf"(?:.*?\bwith\s+(?:the\s+chart\s+(?:settings\s+on|set\s+to)\s+)?\"?(?P<iv>{_INTERVAL_PATTERN})\"?)?",
     re.IGNORECASE,
 )
 _UNCONDITIONAL_BOILERPLATE_SENTENCE_RE = re.compile(
@@ -342,6 +422,12 @@ _BOILERPLATE_FORBIDDEN_RE = re.compile(
     r"|\b(?:odd|even|only|qualify|qualifies|qualified|strike|strikes|next|previous|prior|opening)\b"
     r"|\$|%|\d|\b(?:higher|lower|greater|less|above|below|at\s+least|at\s+most|between|and|or)\b"
     r")",
+    re.IGNORECASE,
+)
+
+
+_ONLY_FEED_BOILERPLATE_RE = re.compile(
+    rf"^Only\s+the\s+{_SAFE_SOURCE_NAME}\s+(?:{_SYM_TOKEN})\s+price\s+feed\s+will\s+be\s+used\.?$",
     re.IGNORECASE,
 )
 
@@ -372,6 +458,9 @@ def _split_secondary_sentences(para: str) -> list[str]:
 def _is_valid_secondary_sentence(sent: str) -> bool:
     if _ALLOWED_SECONDARY_SENTENCE_RE.match(sent):
         return not _SUSPICIOUS_SECONDARY_MODIFIER_RE.search(sent)
+    if _ONLY_FEED_BOILERPLATE_RE.match(sent):
+        body = re.sub(r"^Only\s+", "", sent.strip(), flags=re.IGNORECASE)
+        return not _SUSPICIOUS_SECONDARY_MODIFIER_RE.search(body)
     if _UNCONDITIONAL_BOILERPLATE_SENTENCE_RE.match(sent):
         # Allow literal 50-50 / resolve in exact unconditional boilerplate, forbid any numbers/conditions/title/strikes.
         body = re.sub(r"\b50[\s-]50\.?$", "", sent.strip(), flags=re.IGNORECASE)
@@ -451,11 +540,56 @@ def _tz_from_abbrev(abbrev: str) -> tzinfo:
     return _ET_TZ
 
 
-def _to_24h(hour: int, ampm: str) -> int:
-    ap = ampm.upper()
-    if ap == "AM":
-        return 0 if hour == 12 else hour
-    return 12 if hour == 12 else hour + 12
+def _to_24h(
+    hour: int,
+    ampm: str | None,
+    *,
+    minute: int = 0,
+    meridiem_hint: str | None = None,
+) -> int | None:
+    resolved: int | None
+    if ampm:
+        ap = ampm.upper()
+        if not (0 <= hour <= 12):
+            return None
+        if ap == "AM":
+            resolved = 0 if hour in (0, 12) else hour
+        elif hour == 0:
+            return None
+        else:
+            resolved = 12 if hour == 12 else hour + 12
+    else:
+        if meridiem_hint and meridiem_hint.lower() == "midnight" and hour == 12:
+            resolved = 0
+        elif not (0 <= hour <= 23):
+            return None
+        else:
+            resolved = hour
+
+    if meridiem_hint:
+        hint = meridiem_hint.lower()
+        if minute != 0:
+            return None
+        if hint == "noon" and resolved != 12:
+            return None
+        if hint == "midnight" and resolved != 0:
+            return None
+    return resolved
+
+
+def _closest_month_end_year(mon: int, hr: int, mn: int, tz: tzinfo, end_dt: datetime) -> int | None:
+    best_yr: int | None = None
+    best_diff: float | None = None
+    for yr in (end_dt.year - 1, end_dt.year, end_dt.year + 1):
+        last_d = calendar.monthrange(yr, mon)[1]
+        cand = _local_to_utc_strict(yr, mon, last_d, hr, mn, tz)
+        if cand is None:
+            continue
+        diff = abs((cand - end_dt).total_seconds())
+        if best_yr is None or best_diff is None or diff < best_diff:
+            best_yr = yr
+            best_diff = diff
+    return best_yr
 
 
 def _local_to_utc_strict(
@@ -514,6 +648,8 @@ def _has_multiple_title_times(q_norm: str) -> bool:
     ]
     if len(standalone_md) > 1:
         return True
+    if len(list(_MONTH_IN_TITLE_RE.finditer(q_norm))) > 1:
+        return True
     return False
 
 
@@ -530,7 +666,23 @@ def _parse_single_endpoint(text: str, ref_utc: datetime) -> datetime | None:
         day = int(m_mdt.group("day"))
         hr = _to_24h(int(m_mdt.group("hour")), m_mdt.group("ampm"))
         mn = int(m_mdt.group("minute") or 0)
+        if hr is None or not (0 <= mn <= 59):
+            return None
         tz = _tz_from_abbrev(m_mdt.group("tz"))
+        if yr is not None:
+            return _local_to_utc_strict(yr, mon, day, hr, mn, tz)
+        return _closest_year_dt(mon, day, hr, mn, tz, ref_utc)
+
+    m_24h = _MDY_24H_WITH_TZ_RE.fullmatch(s)
+    if m_24h:
+        yr = int(m_24h.group("year")) if m_24h.group("year") else None
+        mon = _MONTH_MAP[m_24h.group("month").lower()]
+        day = int(m_24h.group("day"))
+        hr = _to_24h(int(m_24h.group("hour")), None)
+        mn = int(m_24h.group("minute"))
+        if hr is None or not (0 <= mn <= 59):
+            return None
+        tz = _tz_from_abbrev(m_24h.group("tz"))
         if yr is not None:
             return _local_to_utc_strict(yr, mon, day, hr, mn, tz)
         return _closest_year_dt(mon, day, hr, mn, tz, ref_utc)
@@ -554,34 +706,117 @@ def _extract_observation_window_utc(
     if start_mode == WindowStartMode.MARKET_CREATION:
         if market_start_dt is None:
             return None
-        m_mdt = _MONTH_DAY_TIME_RE.search(q_norm) or _MONTH_DAY_TIME_RE.search(wspec_s)
-        if m_mdt:
-            win_end = _parse_single_endpoint(m_mdt.group(0), end_dt)
-            if win_end is None:
+        win_end: datetime | None = None
+        m_tm_w = _TIME_ONLY_RE.search(wspec_s)
+        if re.search(r"\blast\s+day\s+of\s+the\s+year\s+specified\s+in\s+the\s+title\b", wspec_s, re.IGNORECASE):
+            if not m_tm_w:
                 return None
-        else:
+            hr = _to_24h(int(m_tm_w.group("hour")), m_tm_w.group("ampm"))
+            mn = int(m_tm_w.group("minute") or 0)
+            if hr is None or not (0 <= mn <= 59):
+                return None
+            tz = _tz_from_abbrev(m_tm_w.group("tz"))
             m_md = _MONTH_DAY_ONLY_RE.search(q_norm)
-            m_tm = _TIME_ONLY_RE.search(wspec_s)
-            if m_md and m_tm:
-                yr = int(m_md.group("year")) if m_md.group("year") else end_dt.year
-                mon = _MONTH_MAP[m_md.group("month").lower()]
-                day = int(m_md.group("day"))
-                hr = _to_24h(int(m_tm.group("hour")), m_tm.group("ampm"))
-                mn = int(m_tm.group("minute") or 0)
-                tz = _tz_from_abbrev(m_tm.group("tz"))
-                win_end = _local_to_utc_strict(yr, mon, day, hr, mn, tz)
-                if win_end is None:
-                    return None
+            m_in_yr = re.search(r"\bin\s+(?P<year>\d{4})\b", q_norm, re.IGNORECASE)
+            if m_md and m_md.group("year"):
+                yr = int(m_md.group("year"))
+                win_end = _local_to_utc_strict(yr, 12, 31, hr, mn, tz)
+            elif m_in_yr:
+                yr = int(m_in_yr.group("year"))
+                win_end = _local_to_utc_strict(yr, 12, 31, hr, mn, tz)
             else:
-                win_end = end_dt
-        if market_start_dt > win_end:
+                yr_c = _closest_month_end_year(12, hr, mn, tz, end_dt)
+                win_end = _local_to_utc_strict(yr_c, 12, 31, hr, mn, tz) if yr_c is not None else None
+        elif re.search(r"\blast\s+day\s+of\s+the\s+month\s+specified\s+in\s+the\s+title\b", wspec_s, re.IGNORECASE):
+            if not m_tm_w:
+                return None
+            m_mon = _MONTH_IN_TITLE_RE.search(q_norm)
+            if not m_mon:
+                return None
+            hr = _to_24h(int(m_tm_w.group("hour")), m_tm_w.group("ampm"))
+            mn = int(m_tm_w.group("minute") or 0)
+            if hr is None or not (0 <= mn <= 59):
+                return None
+            tz = _tz_from_abbrev(m_tm_w.group("tz"))
+            mon = _MONTH_MAP[m_mon.group("month").lower()]
+            yr_opt = int(m_mon.group("year")) if m_mon.group("year") else _closest_month_end_year(mon, hr, mn, tz, end_dt)
+            if yr_opt is None:
+                return None
+            last_day = calendar.monthrange(yr_opt, mon)[1]
+            win_end = _local_to_utc_strict(yr_opt, mon, last_day, hr, mn, tz)
+        elif re.search(r"\blast\s+day\s+of\s+the\s+date\s+range\s+specified\s+in\s+the\s+title\b", wspec_s, re.IGNORECASE):
+            if not m_tm_w:
+                return None
+            m_dr = _DATE_RANGE_RE.search(q_norm)
+            if not m_dr:
+                return None
+            hr = _to_24h(int(m_tm_w.group("hour")), m_tm_w.group("ampm"))
+            mn = int(m_tm_w.group("minute") or 0)
+            if hr is None or not (0 <= mn <= 59):
+                return None
+            tz = _tz_from_abbrev(m_tm_w.group("tz"))
+            m2 = _MONTH_MAP[(m_dr.group("m2") or m_dr.group("m1")).lower()]
+            d2 = int(m_dr.group("d2"))
+            if m_dr.group("year"):
+                win_end = _local_to_utc_strict(int(m_dr.group("year")), m2, d2, hr, mn, tz)
+            else:
+                win_end = _closest_year_dt(m2, d2, hr, mn, tz, end_dt)
+        elif re.search(r"\bon\s+the\s+date\s+specified\s+in\s+the\s+title\b", wspec_s, re.IGNORECASE):
+            if not m_tm_w:
+                return None
+            m_md = _MONTH_DAY_ONLY_RE.search(q_norm)
+            if not m_md:
+                return None
+            hr = _to_24h(int(m_tm_w.group("hour")), m_tm_w.group("ampm"))
+            mn = int(m_tm_w.group("minute") or 0)
+            if hr is None or not (0 <= mn <= 59):
+                return None
+            tz = _tz_from_abbrev(m_tm_w.group("tz"))
+            mon = _MONTH_MAP[m_md.group("month").lower()]
+            day = int(m_md.group("day"))
+            if m_md.group("year"):
+                win_end = _local_to_utc_strict(int(m_md.group("year")), mon, day, hr, mn, tz)
+            else:
+                win_end = _closest_year_dt(mon, day, hr, mn, tz, end_dt)
+        else:
+            m_mdt = (
+                _MONTH_DAY_TIME_RE.search(wspec_s)
+                or _TIME_ON_MONTH_DAY_RE.search(wspec_s)
+                or _MDY_24H_WITH_TZ_RE.search(wspec_s)
+                or _ISO_TS_RE.search(wspec_s)
+                or _MONTH_DAY_TIME_RE.search(q_norm)
+                or _TIME_ON_MONTH_DAY_RE.search(q_norm)
+                or _MDY_24H_WITH_TZ_RE.search(q_norm)
+                or _ISO_TS_RE.search(q_norm)
+            )
+            if m_mdt:
+                win_end = _parse_single_endpoint(m_mdt.group(0), end_dt)
+            else:
+                m_md = _MONTH_DAY_ONLY_RE.search(wspec_s) or _MONTH_DAY_ONLY_RE.search(q_norm)
+                if m_md and m_tm_w:
+                    mon = _MONTH_MAP[m_md.group("month").lower()]
+                    day = int(m_md.group("day"))
+                    hr = _to_24h(int(m_tm_w.group("hour")), m_tm_w.group("ampm"))
+                    mn = int(m_tm_w.group("minute") or 0)
+                    if hr is None or not (0 <= mn <= 59):
+                        return None
+                    tz = _tz_from_abbrev(m_tm_w.group("tz"))
+                    if m_md.group("year"):
+                        win_end = _local_to_utc_strict(int(m_md.group("year")), mon, day, hr, mn, tz)
+                    else:
+                        win_end = _closest_year_dt(mon, day, hr, mn, tz, end_dt)
+                elif m_tm_w is not None:
+                    return None
+                else:
+                    win_end = end_dt
+        if win_end is None or market_start_dt > win_end:
             return None
         return (
             market_start_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
             win_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
         )
 
-    # 1. Dual explicit endpoints in wspec (e.g. "from December 1, 2026, 12:00 AM ET to December 31, 2026, 11:59 PM ET")
+    # 1a. Dual explicit endpoints in wspec (e.g. "from December 1, 2026, 12:00 AM ET to December 31, 2026, 11:59 PM ET")
     m_dual = _DUAL_ENDPOINT_RANGE_RE.fullmatch(wspec_s)
     if m_dual:
         ep2 = _parse_single_endpoint(m_dual.group("ep2"), end_dt)
@@ -592,7 +827,35 @@ def _extract_observation_window_utc(
             return None
         return ep1.strftime("%Y-%m-%dT%H:%M:%SZ"), ep2.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # 2. Title date-range + explicit description start/end time (weekly reach/dip)
+    # 1b. Dual 24h endpoints with trailing timezone ("between November 24, 2025, 14:00 and December 31, 2026, 23:59 in the ET timezone")
+    m_dual24 = _DUAL_24H_RANGE_RE.fullmatch(wspec_s)
+    if m_dual24:
+        tz = _tz_from_abbrev(m_dual24.group("tz"))
+        h1 = _to_24h(int(m_dual24.group("h1")), None)
+        min1 = int(m_dual24.group("min1"))
+        h2 = _to_24h(int(m_dual24.group("h2")), None)
+        min2 = int(m_dual24.group("min2"))
+        if h1 is None or h2 is None or not (0 <= min1 <= 59) or not (0 <= min2 <= 59):
+            return None
+        m1 = _MONTH_MAP[m_dual24.group("m1").lower()]
+        d1 = int(m_dual24.group("d1"))
+        m2 = _MONTH_MAP[m_dual24.group("m2").lower()]
+        d2 = int(m_dual24.group("d2"))
+        if m_dual24.group("y2"):
+            ep2 = _local_to_utc_strict(int(m_dual24.group("y2")), m2, d2, h2, min2, tz)
+        else:
+            ep2 = _closest_year_dt(m2, d2, h2, min2, tz, end_dt)
+        if ep2 is None:
+            return None
+        if m_dual24.group("y1"):
+            ep1 = _local_to_utc_strict(int(m_dual24.group("y1")), m1, d1, h1, min1, tz)
+        else:
+            ep1 = _closest_year_dt(m1, d1, h1, min1, tz, ep2)
+        if ep1 is None or ep1 > ep2:
+            return None
+        return ep1.strftime("%Y-%m-%dT%H:%M:%SZ"), ep2.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # 2a. Title date-range + explicit description start/end time (weekly reach/dip)
     if re.match(r"^during\s+the\s+date\s+range\s+specified\s+in\s+the\s+title\b", wspec_s, re.IGNORECASE):
         m_dr = _DATE_RANGE_RE.search(q_norm)
         m_ft = _DESC_FROM_TO_TIME_RE.search(wspec_s)
@@ -610,6 +873,8 @@ def _extract_observation_window_utc(
         h2 = _to_24h(int(m_ft.group("h2")), m_ft.group("ap2"))
         min2 = int(m_ft.group("min2") or 0)
         tz2 = _tz_from_abbrev(m_ft.group("tz2"))
+        if h1 is None or h2 is None or not (0 <= min1 <= 59) or not (0 <= min2 <= 59):
+            return None
 
         if explicit_yr is not None:
             yr_end = explicit_yr
@@ -623,15 +888,102 @@ def _extract_observation_window_utc(
             yr_end = win_end.astimezone(tz2).year
         yr_start = yr_end - 1 if m1 > m2 else yr_end
         win_start = _local_to_utc_strict(yr_start, m1, d1, h1, min1, tz1)
-        if win_start is None:
+        if win_start is None or win_start > win_end:
             return None
-        if win_start > win_end:
+        return win_start.strftime("%Y-%m-%dT%H:%M:%SZ"), win_end.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # 2b. Title month + explicit description start/end time (monthly reach/dip)
+    if re.match(r"^during\s+the\s+month\s+specified\s+in\s+the\s+title\b", wspec_s, re.IGNORECASE):
+        m_mon = _MONTH_IN_TITLE_RE.search(q_norm)
+        m_ft = _DESC_FROM_TO_TIME_RE.search(wspec_s)
+        if not m_mon or not m_ft:
+            return None
+        mon = _MONTH_MAP[m_mon.group("month").lower()]
+        h1 = _to_24h(int(m_ft.group("h1")), m_ft.group("ap1"))
+        min1 = int(m_ft.group("min1") or 0)
+        tz1 = _tz_from_abbrev(m_ft.group("tz1"))
+        h2 = _to_24h(int(m_ft.group("h2")), m_ft.group("ap2"))
+        min2 = int(m_ft.group("min2") or 0)
+        tz2 = _tz_from_abbrev(m_ft.group("tz2"))
+        if h1 is None or h2 is None or not (0 <= min1 <= 59) or not (0 <= min2 <= 59):
+            return None
+        yr_opt = int(m_mon.group("year")) if m_mon.group("year") else _closest_month_end_year(mon, h2, min2, tz2, end_dt)
+        if yr_opt is None:
+            return None
+        last_day = calendar.monthrange(yr_opt, mon)[1]
+        win_start = _local_to_utc_strict(yr_opt, mon, 1, h1, min1, tz1)
+        win_end = _local_to_utc_strict(yr_opt, mon, last_day, h2, min2, tz2)
+        if win_start is None or win_end is None or win_start > win_end:
+            return None
+        return win_start.strftime("%Y-%m-%dT%H:%M:%SZ"), win_end.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # 2c. Title single date + between T1 and T2 (daily reach/dip)
+    if re.match(r"^on\s+the\s+date\s+specified\s+in\s+the\s+title\b", wspec_s, re.IGNORECASE):
+        m_md = _MONTH_DAY_ONLY_RE.search(q_norm)
+        m_bt = _DESC_BETWEEN_TIME_RE.search(wspec_s)
+        if not m_md or not m_bt:
+            return None
+        mon = _MONTH_MAP[m_md.group("month").lower()]
+        day = int(m_md.group("day"))
+        explicit_yr = int(m_md.group("year")) if m_md.group("year") else None
+        h1 = _to_24h(int(m_bt.group("h1")), m_bt.group("ap1"))
+        min1 = int(m_bt.group("min1") or 0)
+        tz1 = _tz_from_abbrev(m_bt.group("tz1"))
+        h2 = _to_24h(int(m_bt.group("h2")), m_bt.group("ap2"))
+        min2 = int(m_bt.group("min2") or 0)
+        tz2 = _tz_from_abbrev(m_bt.group("tz2"))
+        if h1 is None or h2 is None or not (0 <= min1 <= 59) or not (0 <= min2 <= 59):
+            return None
+        if explicit_yr is not None:
+            yr = explicit_yr
+            win_end = _local_to_utc_strict(yr, mon, day, h2, min2, tz2)
+            if win_end is None:
+                return None
+        else:
+            win_end = _closest_year_dt(mon, day, h2, min2, tz2, end_dt)
+            if win_end is None:
+                return None
+            yr = win_end.astimezone(tz2).year
+        win_start = _local_to_utc_strict(yr, mon, day, h1, min1, tz1)
+        if win_start is None or win_start > win_end:
             return None
         return win_start.strftime("%Y-%m-%dT%H:%M:%SZ"), win_end.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     # 3. Single-candle ending timestamp (ONLY allowed for candle_end or explicit_price ending-on!)
     delta = _interval_timedelta(candle_interval)
     if sentence_kind in ("candle_end", "explicit_price") and delta is not None:
+        m_close = _CANDLE_CLOSING_AT_RE.fullmatch(wspec_s)
+        if m_close:
+            if m_close.group("minute") is None and m_close.group("ampm") is None:
+                return None
+            mn = int(m_close.group("minute") or 0)
+            hr = _to_24h(
+                int(m_close.group("hour")),
+                m_close.group("ampm"),
+                minute=mn,
+                meridiem_hint=m_close.group("hint"),
+            )
+            if hr is None or not (0 <= mn <= 59):
+                return None
+            tz = _tz_from_abbrev(m_close.group("tz"))
+            date_part = m_close.group("date_part").strip()
+            if date_part.lower() == "the date specified in the title":
+                m_md = _MONTH_DAY_ONLY_RE.search(q_norm)
+            else:
+                m_md = _MONTH_DAY_ONLY_RE.fullmatch(date_part)
+            if not m_md:
+                return None
+            mon = _MONTH_MAP[m_md.group("month").lower()]
+            day = int(m_md.group("day"))
+            if m_md.group("year"):
+                win_end = _local_to_utc_strict(int(m_md.group("year")), mon, day, hr, mn, tz)
+            else:
+                win_end = _closest_year_dt(mon, day, hr, mn, tz, end_dt)
+            if win_end is None:
+                return None
+            win_start = win_end - delta
+            return win_start.strftime("%Y-%m-%dT%H:%M:%SZ"), win_end.strftime("%Y-%m-%dT%H:%M:%SZ")
+
         clean_w = re.sub(r"^(?:that\s+ends\s+on|ending\s+on|on|at)\s+", "", wspec_s, flags=re.IGNORECASE).strip()
         if re.fullmatch(r"the\s+(?:time\s+and\s+date|date\s+and\s+time)\s+specified\s+in\s+the\s+title", clean_w, re.IGNORECASE):
             m_ep = _MONTH_DAY_TIME_RE.search(q_norm) or _TIME_ON_MONTH_DAY_RE.search(q_norm) or _ISO_TS_RE.search(q_norm)
@@ -757,6 +1109,8 @@ def parse_market_template(
 
     sentence_kind = ""
     yes_match = _YES_SENTENCE_CANDLE_END_RE.match(primary_para)
+    if yes_match is None:
+        yes_match = _YES_SENTENCE_CANDLE_END_CLOSING_RE.match(primary_para)
     if yes_match is not None:
         sentence_kind = "candle_end"
     else:
@@ -770,19 +1124,31 @@ def parse_market_template(
 
     if yes_match is None:
         return ParseResult(ok=False, reject_reason="unrecognized_template_structure")
+    if yes_match.groupdict().get("creation_tail") and start_mode != WindowStartMode.MARKET_CREATION:
+        return ParseResult(ok=False, reject_reason="unrecognized_template_structure")
 
     # CX-1 & Carbon R3-L1: Split secondary paragraphs into sentences & validate every sentence strictly
-    for extra_para in paragraphs[1:]:
-        sentences = _split_secondary_sentences(extra_para)
-        if not sentences:
-            return ParseResult(ok=False, reject_reason="unrecognized_or_ambiguous_clause")
-        for sent in sentences:
-            if not _is_valid_secondary_sentence(sent):
+    secondary_blob = "\n".join(paragraphs[1:])
+    if secondary_blob:
+        secondary_blob = re.sub(r":\s*\n\s*(?=https?://)", ": ", secondary_blob)
+        secondary_blob = re.sub(
+            r"\n\s*(?=with\s+(?:the\s+chart|\"?[A-Za-z0-9\-]+\"?\s+and\s+\"?Candles\"?))",
+            " ",
+            secondary_blob,
+            flags=re.IGNORECASE,
+        )
+        for extra_para in secondary_blob.split("\n"):
+            sentences = _split_secondary_sentences(extra_para)
+            if not sentences:
                 return ParseResult(ok=False, reject_reason="unrecognized_or_ambiguous_clause")
+            for sent in sentences:
+                if not _is_valid_secondary_sentence(sent):
+                    return ParseResult(ok=False, reject_reason="unrecognized_or_ambiguous_clause")
 
     # 4. Extract AST fields from matched primary sentence + description
     price_field = yes_match.group("pf").strip().lower()
-    symbol = yes_match.group("sym").strip().upper()
+    raw_sym = yes_match.groupdict().get("sym") or yes_match.groupdict().get("sym2") or ""
+    symbol = raw_sym.strip().upper()
     raw_interval = yes_match.group("interval").strip()
     candle_interval = _normalize_candle_interval(raw_interval)
     if not candle_interval or candle_interval == "unspecified":
@@ -813,10 +1179,21 @@ def parse_market_template(
         return ParseResult(ok=False, reject_reason="missing_oracle_source")
     oracle_source_norm = re.sub(r"\s+", " ", oracle_source).lower()
 
-    # Cross-check symbol in description consistency
-    m_sym_desc = _PAIR_SYMBOL_RE.search(d_norm)
-    if m_sym_desc and m_sym_desc.group(1).upper() != symbol:
+    # Cross-check symbol, price_field, and candle_interval consistency across description
+    d_without_urls = _URL_RE.sub(" ", d_norm)
+    desc_syms = {m.group(1).upper() for m in _PAIR_SYMBOL_RE.finditer(d_without_urls)}
+    if desc_syms and desc_syms != {symbol}:
         return ParseResult(ok=False, reject_reason="ambiguous_multiple_symbols")
+    if secondary_blob:
+        sec_clean = _URL_RE.sub(" ", secondary_blob)
+        for m_sec in _SECONDARY_META_EXTRACT_RE.finditer(sec_clean):
+            if m_sec.group("sym").strip().upper() != symbol:
+                return ParseResult(ok=False, reject_reason="ambiguous_multiple_symbols")
+            if m_sec.group("pf").strip().lower() != price_field:
+                return ParseResult(ok=False, reject_reason="secondary_price_field_mismatch")
+            if m_sec.group("iv") and candle_interval != "spot_close":
+                if _normalize_candle_interval(m_sec.group("iv")) != candle_interval:
+                    return ParseResult(ok=False, reject_reason="secondary_interval_mismatch")
 
     # 6. Extract comparator & strike from question AND cross-verify against description AST
     upper_matches = list(_QUESTION_UPPER_RE.finditer(q_norm))
@@ -981,46 +1358,26 @@ def verify_monotonic_pair(
         or parsed_1.candle_interval != parsed_2.candle_interval
         or parsed_1.comparator != parsed_2.comparator
         or parsed_1.strike_unit != parsed_2.strike_unit
-        or parsed_1.time_window_label != parsed_2.time_window_label
-        or parsed_1.window_start_utc != parsed_2.window_start_utc
         or parsed_1.window_end_utc != parsed_2.window_end_utc
         or parsed_1.window_start_mode != parsed_2.window_start_mode
         or parsed_1.sentence_kind != parsed_2.sentence_kind
         or parsed_1.edge_clauses != parsed_2.edge_clauses
         or not parsed_1.window_start_utc
+        or not parsed_2.window_start_utc
         or not parsed_1.window_end_utc
     ):
         return None
 
-    # Start / creation timestamp compatibility checks (R2-H1, Claude B-1, Codex H03)
-    if parsed_1.window_start_mode == WindowStartMode.MARKET_CREATION:
-        if market_1.start_date_iso != market_2.start_date_iso:
-            return None
-        if not market_1.created_at_iso or market_1.created_at_iso != market_2.created_at_iso:
-            return None
-    else:
-        win_start_dt = parse_utc_datetime(parsed_1.window_start_utc)
-        win_end_dt = parse_utc_datetime(parsed_1.window_end_utc)
-        c1_dt = parse_utc_datetime(market_1.created_at_iso)
-        c2_dt = parse_utc_datetime(market_2.created_at_iso)
-        if parsed_1.sentence_kind == "any_candle":
-            if win_start_dt is not None and (
-                (c1_dt is not None and c1_dt > win_start_dt)
-                or (c2_dt is not None and c2_dt > win_start_dt)
-            ):
-                if not market_1.created_at_iso or market_1.created_at_iso != market_2.created_at_iso:
-                    return None
-        else:
-            if win_end_dt is not None and (
-                (c1_dt is not None and c1_dt > win_end_dt)
-                or (c2_dt is not None and c2_dt > win_end_dt)
-            ):
-                return None
+    if parsed_1.window_start_mode == WindowStartMode.FIXED and (
+        parsed_1.time_window_label != parsed_2.time_window_label
+        or parsed_1.window_start_utc != parsed_2.window_start_utc
+    ):
+        return None
 
     if parsed_1.strike == parsed_2.strike:
         return None
 
-    # Determine strict implication direction A => B
+    # Determine strict implication direction A => B before checking window inclusion W_A subseteq W_B
     if parsed_1.comparator in (Comparator.GE, Comparator.GT):
         if parsed_1.strike > parsed_2.strike:
             m_a, p_a, m_b, p_b = market_1, parsed_1, market_2, parsed_2
@@ -1041,6 +1398,54 @@ def verify_monotonic_pair(
         )
     else:
         return None
+
+    # Start / creation timestamp compatibility & strict W_A subseteq W_B checks
+    req_lead = max(timedelta(seconds=60), _interval_timedelta(p_a.candle_interval) or timedelta(seconds=60))
+    c_a = parse_utc_datetime(m_a.created_at_iso)
+    c_b = parse_utc_datetime(m_b.created_at_iso)
+    s_a = parse_utc_datetime(m_a.start_date_iso) if m_a.start_date_iso else None
+    s_b = parse_utc_datetime(m_b.start_date_iso) if m_b.start_date_iso else None
+    if (m_a.start_date_iso and s_a is None) or (m_b.start_date_iso and s_b is None):
+        return None
+    if (m_a.created_at_iso and c_a is None) or (m_b.created_at_iso and c_b is None):
+        return None
+
+    if p_a.window_start_mode == WindowStartMode.MARKET_CREATION:
+        if c_a is None or c_b is None:
+            return None
+        min_a = min(dt for dt in (c_a, s_a) if dt is not None)
+        max_b = max(dt for dt in (c_b, s_b) if dt is not None)
+        same_timestamps = (
+            m_a.created_at_iso == m_b.created_at_iso
+            and m_a.start_date_iso == m_b.start_date_iso
+        )
+        if not (same_timestamps or max_b + req_lead <= min_a):
+            return None
+    else:
+        win_start_dt = parse_utc_datetime(p_a.window_start_utc)
+        win_end_dt = parse_utc_datetime(p_a.window_end_utc)
+        if win_end_dt is not None and any(
+            dt is not None and dt > win_end_dt for dt in (c_a, c_b, s_a, s_b)
+        ):
+            return None
+        if p_a.sentence_kind == "any_candle" and win_start_dt is not None:
+            any_after_start = (
+                c_a is None
+                or c_b is None
+                or any(dt is not None and dt > win_start_dt for dt in (c_a, c_b, s_a, s_b))
+            )
+            if any_after_start:
+                if c_a is None or c_b is None:
+                    return None
+                same_c = abs((c_a - c_b).total_seconds()) <= 30
+                same_s = (s_a is None and s_b is None) or (
+                    s_a is not None and s_b is not None and abs((s_a - s_b).total_seconds()) <= 30
+                )
+                if not (same_c and same_s):
+                    min_a = min(dt for dt in (c_a, s_a) if dt is not None)
+                    max_b = max(dt for dt in (c_b, s_b) if dt is not None)
+                    if max_b + req_lead > min_a:
+                        return None
 
     rh_a = build_market_rules_hash(m_a, p_a.oracle_source)
     rh_b = build_market_rules_hash(m_b, p_b.oracle_source)
@@ -1090,12 +1495,17 @@ def discover_ladder_pairs(
             continue
         parsed_count += 1
         t = res.template
+        start_key = (
+            "MARKET_CREATION"
+            if t.window_start_mode == WindowStartMode.MARKET_CREATION
+            else t.window_start_utc
+        )
         key = (
             m.event_id,
             t.question_masked,
             t.description_masked,
             t.comparator.value,
-            t.window_start_utc,
+            start_key,
             t.window_end_utc,
         )
         grouped[key].append((m, t))
