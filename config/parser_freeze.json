@@ -5,9 +5,9 @@
     "config/risk_limits.yaml": "677e774abacf5f8f6d022d5482a7b9bb88502019d597efebf48821e375fb4adc",
     "src/poly_arb/metadata.py": "64ee2a9d320d5d4fe5343a9ef9c8aca6c889acd113d922f12a773e955acdc219",
     "src/poly_arb/models.py": "2bcd04d090de2b0ed1704a45857ff4ed587217f7f8b077839bf089511e086512",
-    "src/poly_arb/phase0/historical_audit.py": "ad29cd32e75b378536e282bf902fc11a07292b1e1ba3aa7243c0fd29d984e34e",
+    "src/poly_arb/phase0/historical_audit.py": "fbb6e58fe50e019c85a1d519a593bd9b9969ad5ce8d25b4678b08140c1c50269",
     "src/poly_arb/slow/gamma_crawler.py": "26df738280b30ba658715b93ea8d85c0a16caed7227c7f254b55135e873674b8",
-    "src/poly_arb/slow/template_verifier.py": "a9e378042bff3a7c8ebbce549fb547e25014ef233a31ebed9a288d2a9c8f175c",
+    "src/poly_arb/slow/template_verifier.py": "4b95ffdb02417823bf32e9eae99d77aa0541c4f56a7d95ab9738c1829a7c16ec",
     "src/poly_arb/stats.py": "106bc5fd1418a8299c8b4a4ab800b8739f0a2d27073f7fffac25c77d04765e7b"
   },
   "freeze_history": [
@@ -55,13 +55,33 @@
       "notes": "",
       "reason": "Phase 0 Round-2 Carbon audit fixes (R2-B1/B2, R2-H1..H6, R2-M1..M5)",
       "sha256": "a0238940d3112ef9c956133fbe72b296c0450e51e5e08cb09f7624729af51f42"
+    },
+    {
+      "blueprint_version": "0.3.1",
+      "file": "src/poly_arb/slow/template_verifier.py",
+      "files": {
+        "config/risk_limits.yaml": "677e774abacf5f8f6d022d5482a7b9bb88502019d597efebf48821e375fb4adc",
+        "src/poly_arb/metadata.py": "64ee2a9d320d5d4fe5343a9ef9c8aca6c889acd113d922f12a773e955acdc219",
+        "src/poly_arb/models.py": "2bcd04d090de2b0ed1704a45857ff4ed587217f7f8b077839bf089511e086512",
+        "src/poly_arb/phase0/historical_audit.py": "ad29cd32e75b378536e282bf902fc11a07292b1e1ba3aa7243c0fd29d984e34e",
+        "src/poly_arb/slow/gamma_crawler.py": "26df738280b30ba658715b93ea8d85c0a16caed7227c7f254b55135e873674b8",
+        "src/poly_arb/slow/template_verifier.py": "a9e378042bff3a7c8ebbce549fb547e25014ef233a31ebed9a288d2a9c8f175c",
+        "src/poly_arb/stats.py": "106bc5fd1418a8299c8b4a4ab800b8739f0a2d27073f7fffac25c77d04765e7b"
+      },
+      "frozen_at_utc": "2026-12-06T12:29:16.114728+00:00",
+      "git_commit": "e38673a13a7bd63858049a2a0de9ac8f2c608ff9",
+      "git_dirty": false,
+      "holdout_cutoff_utc": "2026-12-06T00:00:00Z",
+      "notes": "",
+      "reason": "Clean committed Phase 0 freeze after Claude, Codex, and Carbon audit closures",
+      "sha256": "795706c824252de4ea53c5ee56103fb6d439a6066adad3a83735a4f4645d885b"
     }
   ],
-  "frozen_at_utc": "2026-12-06T12:29:16.114728+00:00",
-  "git_commit": "e38673a13a7bd63858049a2a0de9ac8f2c608ff9",
+  "frozen_at_utc": "2026-12-07T02:16:33.609344+00:00",
+  "git_commit": "474b840ededc50f1329a8ff1f94dd97ab5b03852",
   "git_dirty": false,
-  "holdout_cutoff_utc": "2026-12-06T00:00:00Z",
+  "holdout_cutoff_utc": "2026-12-07T02:00:00Z",
   "notes": "",
-  "reason": "Clean committed Phase 0 freeze after Claude, Codex, and Carbon audit closures",
-  "sha256": "795706c824252de4ea53c5ee56103fb6d439a6066adad3a83735a4f4645d885b"
+  "reason": "Expand Stage-2 deterministic templates to daily/weekly/monthly/yearly crypto ladders and upgrade v2 compact recorder + streaming simulator",
+  "sha256": "7ffe5fa67b9880cd15fa8e0eb6e7b78af60080e746d1c83c3a75554246c4cd72"
 }
